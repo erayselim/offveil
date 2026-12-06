@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -293,5 +294,36 @@ func TestSourceAndEmbeddedPolicyMatch(t *testing.T) {
 	}
 	if err := ruleset.VerifyHexKey(ruleset.DefaultPublicKeyHex, raw, string(sig)); err != nil {
 		t.Fatalf("source signature: %v", err)
+	}
+}
+
+func TestRemoteUpdateCooldownAppliesWithoutCache(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("OFFVEIL_RULESET_CACHE", cache)
+	t.Setenv("OFFVEIL_RULESET_URL", "https://updates.example.test")
+
+	var hits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})}
+
+	for i := range 2 {
+		snap, err := ruleset.Load(context.Background(), ruleset.LoadOptions{HTTPClient: client})
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		if snap.Source != "embedded" {
+			t.Fatalf("attempt %d: expected embedded fallback, got %q", i, snap.Source)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected remote cooldown after failed embedded check, got %d HTTP hits", hits.Load())
 	}
 }

@@ -1,5 +1,7 @@
 import {
   forwardRef,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -11,9 +13,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChevronRight, X } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { AppearancePage } from "@/components/appearance-page";
-import { SplitTunnelPage } from "@/components/split-tunnel-page";
+import {
+  AnimatePresence,
+  domAnimation,
+  LazyMotion,
+  useReducedMotion,
+} from "motion/react";
+import * as motion from "motion/react-m";
 import {
   ChevronDownIcon,
   type ChevronDownIconHandle,
@@ -28,7 +34,6 @@ import {
   SettingsIcon,
   type SettingsIconHandle,
 } from "@/components/icons/settings";
-import { SettingsPage } from "@/components/settings-page";
 import {
   Dialog,
   DialogClose,
@@ -77,7 +82,6 @@ import {
   type SplitTunnelConfig,
   type SplitTunnelSummary,
 } from "./split-tunnel";
-import { UpdateFlowDialog } from "./update-dialog";
 import { isUpdateActionPhase, isUpdateBusyPhase } from "./updates";
 import { useAppUpdates } from "./use-app-updates";
 import { useStatusPolling } from "./use-status-polling";
@@ -87,6 +91,27 @@ import {
   persistThemePref,
   type ThemePref,
 } from "./theme";
+
+const AppearancePage = lazy(() =>
+  import("@/components/appearance-page").then((mod) => ({
+    default: mod.AppearancePage,
+  })),
+);
+const SettingsPage = lazy(() =>
+  import("@/components/settings-page").then((mod) => ({
+    default: mod.SettingsPage,
+  })),
+);
+const SplitTunnelPage = lazy(() =>
+  import("@/components/split-tunnel-page").then((mod) => ({
+    default: mod.SplitTunnelPage,
+  })),
+);
+const UpdateFlowDialog = lazy(() =>
+  import("./update-dialog").then((mod) => ({
+    default: mod.UpdateFlowDialog,
+  })),
+);
 
 type BootstrapState = "ready" | "needs_install";
 
@@ -197,7 +222,7 @@ function copyFor(
   return { title: m.notProtected, hint: m.notProtectedHint };
 }
 
-const MIN_BUSY_MS = 800;
+const MIN_BUSY_MS = 300;
 
 async function holdBusy(started: number) {
   const left = MIN_BUSY_MS - (Date.now() - started);
@@ -469,35 +494,41 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      try {
-        const b = await invoke<BootstrapInfo>("probe_bootstrap");
-        if (cancelled) return;
+      const [bootRes, autostartRes, autoconnectRes] = await Promise.allSettled([
+        invoke<BootstrapInfo>("probe_bootstrap"),
+        invoke<boolean>("autostart_is_enabled"),
+        invoke<boolean>("autoconnect_is_enabled"),
+      ]);
+      if (cancelled) return;
+
+      if (autostartRes.status === "fulfilled") {
+        setAutostartOn(autostartRes.value);
+      }
+      if (autoconnectRes.status === "fulfilled") {
+        setAutoconnectOn(autoconnectRes.value);
+      }
+
+      if (bootRes.status === "fulfilled") {
+        const b = bootRes.value;
         setBootstrap(b);
         if (requiresAdminSetup(b)) {
           setPhase("setup");
+        } else if (!b.pipe_ok) {
+          // Demand-start service is installed but stopped; skip a doomed
+          // get_status -> second probe_bootstrap roundtrip on cold launch.
+          setStatus(null);
+          setError(null);
+          setPhase("ready");
         } else {
           await refreshStatus();
         }
-      } catch (e) {
-        if (!cancelled) {
-          setError(String(e));
-          setPhase("error");
-        }
+      } else {
+        setError(String(bootRes.reason));
+        setPhase("error");
       }
-      try {
-        const on = await invoke<boolean>("autostart_is_enabled");
-        if (!cancelled) setAutostartOn(on);
-      } catch {
-        /* keep default on */
-      }
-      try {
-        const on = await invoke<boolean>("autoconnect_is_enabled");
-        if (!cancelled) setAutoconnectOn(on);
-      } catch {
-        /* keep default on */
-      }
+
       if (!cancelled) {
-        await refreshSplitTunnel();
+        void refreshSplitTunnel();
       }
     })();
     return () => {
@@ -757,6 +788,7 @@ export default function App() {
   });
 
   return (
+    <LazyMotion features={domAnimation} strict>
     <TooltipProvider>
       <div className="relative flex h-full flex-col overflow-hidden bg-background">
         <div className="relative flex min-h-0 flex-1 flex-col pt-[22px] pb-6">
@@ -901,64 +933,68 @@ export default function App() {
                 </>
               )}
 
-              {panel === "settings" && (
-                <SettingsPage
-                  m={m}
-                  locale={locale}
-                  onLocale={setLang}
-                  onBack={() => setPanel("home")}
-                  autostartOn={autostartOn}
-                  onAutostartToggle={() => void onAutostartToggle()}
-                  autoconnectOn={autoconnectOn}
-                  onAutoconnectToggle={() => void onAutoconnectToggle()}
-                  autoCheckOn={updates.prefs.autoCheck}
-                  onAutoCheckToggle={() =>
-                    updates.setPrefs({
-                      ...updates.prefs,
-                      autoCheck: !updates.prefs.autoCheck,
-                    })
-                  }
-                  autoDownloadOn={updates.prefs.autoDownload}
-                  onAutoDownloadToggle={() =>
-                    updates.setPrefs({
-                      ...updates.prefs,
-                      autoDownload: !updates.prefs.autoDownload,
-                    })
-                  }
-                  busy={busy}
-                  protection={protection}
-                  onConnectionTest={() => void onConnectionTest()}
-                  onDiagnostics={() => void onDiagnostics()}
-                  testNote={testNote}
-                  diagNote={diagNote}
-                  diagBusy={diagBusy}
-                  error={diagError ?? error}
-                  diagPath={diagPath}
-                  onOpenDiagFolder={() => void onOpenDiagFolder()}
-                  onShareIssue={() => void onShareIssue()}
-                />
-              )}
+              {panel !== "home" && (
+                <Suspense fallback={null}>
+                  {panel === "settings" && (
+                    <SettingsPage
+                      m={m}
+                      locale={locale}
+                      onLocale={setLang}
+                      onBack={() => setPanel("home")}
+                      autostartOn={autostartOn}
+                      onAutostartToggle={() => void onAutostartToggle()}
+                      autoconnectOn={autoconnectOn}
+                      onAutoconnectToggle={() => void onAutoconnectToggle()}
+                      autoCheckOn={updates.prefs.autoCheck}
+                      onAutoCheckToggle={() =>
+                        updates.setPrefs({
+                          ...updates.prefs,
+                          autoCheck: !updates.prefs.autoCheck,
+                        })
+                      }
+                      autoDownloadOn={updates.prefs.autoDownload}
+                      onAutoDownloadToggle={() =>
+                        updates.setPrefs({
+                          ...updates.prefs,
+                          autoDownload: !updates.prefs.autoDownload,
+                        })
+                      }
+                      busy={busy}
+                      protection={protection}
+                      onConnectionTest={() => void onConnectionTest()}
+                      onDiagnostics={() => void onDiagnostics()}
+                      testNote={testNote}
+                      diagNote={diagNote}
+                      diagBusy={diagBusy}
+                      error={diagError ?? error}
+                      diagPath={diagPath}
+                      onOpenDiagFolder={() => void onOpenDiagFolder()}
+                      onShareIssue={() => void onShareIssue()}
+                    />
+                  )}
 
-              {panel === "appearance" && (
-                <AppearancePage
-                  themePref={themePref}
-                  onChange={setTheme}
-                  appIcon={appIcon}
-                  onAppIconChange={setAppIcon}
-                  onBack={() => setPanel("home")}
-                  m={m}
-                />
-              )}
+                  {panel === "appearance" && (
+                    <AppearancePage
+                      themePref={themePref}
+                      onChange={setTheme}
+                      appIcon={appIcon}
+                      onAppIconChange={setAppIcon}
+                      onBack={() => setPanel("home")}
+                      m={m}
+                    />
+                  )}
 
-              {panel === "split-tunnel" && (
-                <SplitTunnelPage
-                  config={splitTunnel}
-                  saving={splitTunnelSaving}
-                  error={splitTunnelError}
-                  m={m}
-                  onSave={onSaveSplitTunnel}
-                  onBack={() => setPanel("home")}
-                />
+                  {panel === "split-tunnel" && (
+                    <SplitTunnelPage
+                      config={splitTunnel}
+                      saving={splitTunnelSaving}
+                      error={splitTunnelError}
+                      m={m}
+                      onSave={onSaveSplitTunnel}
+                      onBack={() => setPanel("home")}
+                    />
+                  )}
+                </Suspense>
               )}
             </PanelFrame>
           </AnimatePresence>
@@ -1020,21 +1056,26 @@ export default function App() {
             </div>
           </DialogContent>
         </Dialog>
-        <UpdateFlowDialog
-          open={updates.dialogOpen}
-          phase={updates.phase}
-          locale={locale}
-          version={updates.pending?.version ?? ""}
-          notes={updates.notes}
-          downloadPct={updates.downloadPct}
-          error={updates.dialogError}
-          m={m}
-          onOpenChange={(open) => {
-            if (!open) updates.closeDialog();
-          }}
-          onPrimary={() => updates.onPrimary()}
-        />
+        {updates.dialogOpen && (
+          <Suspense fallback={null}>
+            <UpdateFlowDialog
+              open={updates.dialogOpen}
+              phase={updates.phase}
+              locale={locale}
+              version={updates.pending?.version ?? ""}
+              notes={updates.notes}
+              downloadPct={updates.downloadPct}
+              error={updates.dialogError}
+              m={m}
+              onOpenChange={(open) => {
+                if (!open) updates.closeDialog();
+              }}
+              onPrimary={() => updates.onPrimary()}
+            />
+          </Suspense>
+        )}
       </div>
     </TooltipProvider>
+    </LazyMotion>
   );
 }

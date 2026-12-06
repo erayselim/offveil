@@ -165,7 +165,8 @@ pub fn call_with(method: &str, params: Option<Value>, opts: CallOpts) -> Result<
         method: method.to_string(),
         params,
     };
-    let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    let mut body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    body.push(b'\n');
 
     let deadline = Instant::now() + opts.timeout;
     let mut busy_left = opts.busy_retries;
@@ -198,12 +199,18 @@ fn try_once(body: &[u8], deadline: Instant) -> Result<Value, String> {
 }
 
 fn rpc_roundtrip<S: Read + Write>(mut stream: S, body: &[u8]) -> Result<Value, String> {
-    stream
-        .write_all(body)
-        .map_err(|e| format!("pipe write: {e}"))?;
-    stream
-        .write_all(b"\n")
-        .map_err(|e| format!("pipe write nl: {e}"))?;
+    if body.ends_with(b"\n") {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("pipe write: {e}"))?;
+    } else {
+        let mut framed = Vec::with_capacity(body.len() + 1);
+        framed.extend_from_slice(body);
+        framed.push(b'\n');
+        stream
+            .write_all(&framed)
+            .map_err(|e| format!("pipe write: {e}"))?;
+    }
     stream.flush().map_err(|e| format!("pipe flush: {e}"))?;
 
     let mut reader = BufReader::new(stream);

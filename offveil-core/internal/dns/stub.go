@@ -304,7 +304,9 @@ func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
 		slog.Debug("dns stub: plain fallback ok", "q", q.Name, "via", ep)
 	}
 
-	out := resp.Copy()
+	// Exchange and exchangePlain always return a private *mdns.Msg copy, so we
+	// can adjust header fields and strip records in place without cloning again.
+	out := resp
 	out.Id = r.Id
 	out.Response = true
 	out.RecursionAvailable = true

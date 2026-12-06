@@ -11,7 +11,7 @@ if (-not (Test-Path $coreExe)) {
     Write-Host "Building offveil-core.exe"
     Push-Location $Core
     try {
-        go build -o offveil-core.exe .\cmd\offveil-core
+        go build -trimpath -ldflags="-s -w" -o offveil-core.exe .\cmd\offveil-core
     } finally {
         Pop-Location
     }

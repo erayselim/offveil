@@ -344,7 +344,7 @@ func TestDoHCacheBoundAndShortestRecordTTL(t *testing.T) {
 		t.Fatalf("cache size=%d", len(c.cache))
 	}
 	q := dnsQuestion("example.com", 1)
-	r := dnsAnswer(q, "203.0.113.9", 300)
+	r := dnsAnswer(q, "203.0.113.9", 600)
 	if ttl := cacheableTTL(q, r, c.poison); ttl != dohCacheMaxTTL {
 		t.Fatalf("cache TTL was not capped: %v", ttl)
 	}

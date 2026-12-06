@@ -31,7 +31,7 @@ if ! CORE_BIN="$(find_core)"; then
   echo "Building offveil-core (darwin/arm64)"
   (
     cd "$CORE"
-    CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o offveil-core ./cmd/offveil-core
+    CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o offveil-core ./cmd/offveil-core
   )
   CORE_BIN="${CORE}/offveil-core"
 fi
