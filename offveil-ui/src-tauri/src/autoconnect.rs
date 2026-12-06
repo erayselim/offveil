@@ -4,7 +4,7 @@
 //! start it (Windows `StartService` / Darwin passwordless `sudo -n … start`)
 //! then IPC `start`. Never prompts for admin.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::core_ipc;
 use crate::service::{self, BootstrapState};
+use crate::split_tunnel;
 use crate::QUITTING;
 
 static CONNECTING: AtomicBool = AtomicBool::new(false);
@@ -83,13 +84,14 @@ pub fn spawn(app: &AppHandle) {
         return;
     }
     let marker = disabled_marker(app);
+    let config_dir = split_tunnel::config_dir(app);
     thread::spawn(move || {
         // spawn() is called during setup and from a synchronous UI command.
         // Probe IPC and compare Mac payloads here, so neither can stall tray
         // clicks or window presentation on the main event loop.
         // Missing service / start grant cannot recover without admin — don't retry.
         if !matches!(service::probe().state, BootstrapState::NeedsInstall) {
-            let _ok = try_connect_loop(&marker);
+            let _ok = try_connect_loop(&marker, &config_dir);
         }
         CONNECTING.store(false, Ordering::SeqCst);
     });
@@ -101,7 +103,7 @@ fn is_permanent_err(err: &str) -> bool {
         || err.contains("password is required")
 }
 
-fn try_connect_loop(disabled: &PathBuf) -> bool {
+fn try_connect_loop(disabled: &Path, config_dir: &Path) -> bool {
     for attempt in 0..16 {
         if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
             return false;
@@ -109,7 +111,7 @@ fn try_connect_loop(disabled: &PathBuf) -> bool {
         if disabled.is_file() {
             return false;
         }
-        match try_connect_once() {
+        match try_connect_once(config_dir) {
             Ok(()) => return true,
             Err(e) if is_permanent_err(&e) => {
                 eprintln!("offveil autoconnect: skipped ({e})");
@@ -124,16 +126,18 @@ fn try_connect_loop(disabled: &PathBuf) -> bool {
     false
 }
 
-fn try_connect_once() -> Result<(), String> {
+fn try_connect_once(config_dir: &Path) -> Result<(), String> {
     if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
         return Err("quitting".into());
     }
     if let Ok(s) = core_ipc::status() {
+        split_tunnel::sync_pending_in_dir(config_dir);
         if s.protection || s.state == "starting" {
             return Ok(());
         }
     }
     service::start_installed()?;
+    split_tunnel::sync_pending_in_dir(config_dir);
     if let Ok(s) = core_ipc::status() {
         if s.protection || s.state == "starting" {
             return Ok(());

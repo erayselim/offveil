@@ -87,6 +87,32 @@ export type Messages = {
   creditsLicense: string;
   creditsDevelopedBy: string;
   privateRelayHint: string;
+  splitTunnel: string;
+  splitTunnelMode: string;
+  splitTunnelModeAll: string;
+  splitTunnelModeInclusive: string;
+  splitTunnelModeExclusive: string;
+  splitTunnelSummaryAll: string;
+  splitTunnelSummaryInclusive: string;
+  splitTunnelSummaryExclusive: string;
+  splitTunnelHintAll: string;
+  splitTunnelHintInclusive: string;
+  splitTunnelHintExclusive: string;
+  splitTunnelAddFile: string;
+  splitTunnelRunningApps: string;
+  splitTunnelSearchPlaceholder: string;
+  splitTunnelRefreshRunning: string;
+  splitTunnelClearSearch: string;
+  splitTunnelRunningLoading: string;
+  splitTunnelRunningEmpty: string;
+  splitTunnelRunningNoMatch: string;
+  splitTunnelAdded: string;
+  splitTunnelListTitle: string;
+  splitTunnelEmptyInclusive: string;
+  splitTunnelEmptyExclusive: string;
+  splitTunnelRemoveApp: string;
+  splitTunnelSaving: string;
+  splitTunnelLimitReached: string;
 };
 
 const tr: Messages = {
@@ -176,6 +202,32 @@ const tr: Messages = {
   creditsLicense: "Apache-2.0",
   creditsDevelopedBy: "Geliştiren",
   privateRelayHint: "iCloud Özel Aktarma kapalı olsun.",
+  splitTunnel: "Bölünmüş tünelleme",
+  splitTunnelMode: "Mod",
+  splitTunnelModeAll: "Tümü",
+  splitTunnelModeInclusive: "Yalnızca seçili",
+  splitTunnelModeExclusive: "Hariç tut",
+  splitTunnelSummaryAll: "Tüm uygulamalar",
+  splitTunnelSummaryInclusive: "Yalnızca seçili · {count}",
+  splitTunnelSummaryExclusive: "Hariç tutulanlar · {count}",
+  splitTunnelHintAll: "Tüm uygulamalar koruma altındadır.",
+  splitTunnelHintInclusive: "Yalnızca listedeki uygulamalar tünellenir.",
+  splitTunnelHintExclusive: "Listedeki uygulamalar doğrudan bağlanır.",
+  splitTunnelAddFile: "Dosyadan ekle",
+  splitTunnelRunningApps: "Çalışan uygulamalar",
+  splitTunnelSearchPlaceholder: "Uygulama ara…",
+  splitTunnelRefreshRunning: "Listeyi yenile",
+  splitTunnelClearSearch: "Aramayı temizle",
+  splitTunnelRunningLoading: "Uygulamalar taranıyor…",
+  splitTunnelRunningEmpty: "Çalışan uygulama bulunamadı.",
+  splitTunnelRunningNoMatch: "Eşleşen uygulama yok.",
+  splitTunnelAdded: "Eklendi",
+  splitTunnelListTitle: "Uygulamalar",
+  splitTunnelEmptyInclusive: "Liste boşken hiçbir uygulama tünellenmez.",
+  splitTunnelEmptyExclusive: "Henüz hariç tutulan uygulama yok.",
+  splitTunnelRemoveApp: "{name} kaldır",
+  splitTunnelSaving: "Kaydediliyor…",
+  splitTunnelLimitReached: "En fazla {max} uygulama eklenebilir.",
 };
 
 const en: Messages = {
@@ -265,6 +317,32 @@ const en: Messages = {
   creditsLicense: "Apache-2.0",
   creditsDevelopedBy: "Developed by",
   privateRelayHint: "Keep iCloud Private Relay off.",
+  splitTunnel: "Split tunneling",
+  splitTunnelMode: "Mode",
+  splitTunnelModeAll: "All",
+  splitTunnelModeInclusive: "Only selected",
+  splitTunnelModeExclusive: "Exclude",
+  splitTunnelSummaryAll: "All apps",
+  splitTunnelSummaryInclusive: "Only selected · {count}",
+  splitTunnelSummaryExclusive: "Excluded · {count}",
+  splitTunnelHintAll: "All apps use protection.",
+  splitTunnelHintInclusive: "Only apps in this list use the tunnel.",
+  splitTunnelHintExclusive: "Apps in this list connect directly.",
+  splitTunnelAddFile: "Add from file",
+  splitTunnelRunningApps: "Running apps",
+  splitTunnelSearchPlaceholder: "Search apps…",
+  splitTunnelRefreshRunning: "Refresh list",
+  splitTunnelClearSearch: "Clear search",
+  splitTunnelRunningLoading: "Scanning apps…",
+  splitTunnelRunningEmpty: "No running apps found.",
+  splitTunnelRunningNoMatch: "No matching apps.",
+  splitTunnelAdded: "Added",
+  splitTunnelListTitle: "Apps",
+  splitTunnelEmptyInclusive: "No apps are tunneled while the list is empty.",
+  splitTunnelEmptyExclusive: "No excluded apps yet.",
+  splitTunnelRemoveApp: "Remove {name}",
+  splitTunnelSaving: "Saving…",
+  splitTunnelLimitReached: "You can add up to {max} apps.",
 };
 
 const STORAGE_KEY = "offveil.locale";

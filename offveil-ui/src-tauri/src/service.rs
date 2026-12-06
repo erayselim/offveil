@@ -455,7 +455,7 @@ fn elevate_setup(core: &Path) -> Result<(), String> {
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
-        info.nShow = SW_HIDE as i32;
+        info.nShow = SW_HIDE;
 
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {
