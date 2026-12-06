@@ -3,7 +3,7 @@
 The sidecar keeps upstream v1.13.14 (commit
 `25a600db24f7680ad9806ce5427bd0ab8afe1114`). Its upstream source is unmodified.
 This separate Go module locks security updates to its dependencies without
-linking GPL code into offveil-core. Both supported platforms use Go 1.26.10,
+linking GPL code into offveil-core. Both supported platforms use Go 1.26.11,
 CGO disabled and `with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api`.
 Optional upstream features that offveil does not configure are not enabled.
 
@@ -23,7 +23,7 @@ GitHub releases include `sing-box-1.13.14-source.zip`, the exact upstream Go
 module source archive. Dependency versions/checksums and the full build recipe
 are in this directory in the same offveil release tag. Dependencies are fetched
 through Go's module checksum verification. To rebuild manually, from this
-directory with Go 1.26.10, run (use `.exe` on Windows):
+directory with Go 1.26.11, run (use `.exe` on Windows):
 
 ```sh
 CGO_ENABLED=0 go build -mod=readonly -trimpath \

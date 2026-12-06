@@ -26,7 +26,7 @@ are preserved. The Windows binary is unmodified.
 | Release source asset | `sing-box-1.13.14-source.zip` |
 | Source module checksum | `h1:p9/eqwilCgzyR/DpKM8hq7ppvzPIq1QMLgZWT3Cbg10=` |
 | Binary | `sing-box.exe` / `sing-box` (general network tunnel) |
-| Build | Go 1.26.10; security-updated dependency lock in `offveil-core/tools/singbox` |
+| Build | Go 1.26.11; security-updated dependency lock in `offveil-core/tools/singbox` |
 | License files | `offveil-core/third_party/sing-box/LICENSE`, `COPYING` (GNU GPL-3.0) |
 | Source | https://github.com/SagerNet/sing-box/tree/v1.13.14 |
 
