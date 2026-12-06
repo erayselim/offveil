@@ -22,7 +22,7 @@ jobs:
   macos:
     runs-on: macos-latest
     env:
-      GO_VERSION: "1.26.10"
+      GO_VERSION: "1.26.11"
       NODE_VERSION: "22"
     steps:
       - name: Checkout
@@ -110,7 +110,7 @@ jobs:
         working-directory: offveil-ui
         run: |
           npm ci
-          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs
+          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs ../scripts/split-tunnel.test.cjs
 
       - name: Stage Darwin bundle binaries
         run: bash ./scripts/stage-bundle-darwin.sh

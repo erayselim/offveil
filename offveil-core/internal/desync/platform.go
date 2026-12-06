@@ -33,18 +33,19 @@ func ContainsFakeOrTTL(args []string) bool {
 	return false
 }
 
-// ContainsDarwinUnsupported also rejects cached disorder/disoob strategies:
-// both call setttl() internally in ByeDPI v0.17.3.
+// ContainsDarwinUnsupported rejects strategies that use explicit or implicit
+// TTL manipulation (fake, disorder, disoob, udp-fake, def-ttl), which fails on
+// BSD/macOS sockets. --timeout is supported by our patched Darwin ciadpi build.
 func ContainsDarwinUnsupported(args []string) bool {
 	for _, arg := range args {
 		name, _, _ := strings.Cut(arg, "=")
 		switch name {
-		case "--fake", "--ttl", "--disorder", "--disoob", "--timeout", "--udp-fake", "--def-ttl":
+		case "--fake", "--ttl", "--disorder", "--disoob", "--udp-fake", "--def-ttl":
 			return true
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
 			switch arg[1] {
-			case 'f', 't', 'd', 'q', 'T', 'a', 'g':
+			case 'f', 't', 'd', 'q', 'a', 'g':
 				return true
 			}
 		}

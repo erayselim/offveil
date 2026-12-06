@@ -13,9 +13,20 @@ func TestDefaultSafeStrategy(t *testing.T) {
 		t.Fatalf("id=%s", s.ID)
 	}
 	joined := strings.Join(s.Args, " ")
-	for _, need := range []string{"--no-domain", "--split", "--disorder", "--auto", "torst", "ssl_err", "--tlsrec", "--fake"} {
+	for _, need := range []string{"--no-domain", "--timeout 3", "--split 2", "--tlsrec 1+s", "--disorder 3+s", "--auto torst", "--auto ssl_err", "--fake -1", "--ttl 4"} {
 		if !strings.Contains(joined, need) {
 			t.Fatalf("strategy missing %q in %s", need, joined)
+		}
+	}
+	if strings.Contains(joined, "--ttl 8") {
+		t.Fatalf("default strategy still uses --ttl 8: %s", joined)
+	}
+	if strings.Index(joined, "--tlsrec") > strings.Index(joined, "--auto torst") {
+		t.Fatalf("expected --tlsrec in primary group before --auto torst: %s", joined)
+	}
+	for _, cand := range desync.ScanCandidates() {
+		if strings.Contains(strings.Join(cand.Args, " "), "--ttl 8") {
+			t.Fatalf("candidate %s still uses --ttl 8", cand.ID)
 		}
 	}
 }
@@ -69,5 +80,31 @@ func TestBuildArgsStripsNoUDP(t *testing.T) {
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "--no-udp") || strings.Contains(joined, "-U") {
 		t.Fatalf("still has no-udp: %v", args)
+	}
+}
+
+func TestBuildArgsMaxConnDefaultAndOverride(t *testing.T) {
+	args := desync.BuildArgs("127.0.0.1", 18080, desync.DefaultSafeStrategy())
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--max-conn 1024") {
+		t.Fatalf("expected default --max-conn 1024: %v", args)
+	}
+
+	custom := desync.Strategy{
+		ID:   "custom-max-conn",
+		Args: []string{"--no-domain", "--max-conn", "2048", "--split", "1"},
+	}
+	customArgs := desync.BuildArgs("127.0.0.1", 18080, custom)
+	if strings.Count(strings.Join(customArgs, " "), "--max-conn") != 1 {
+		t.Fatalf("duplicated --max-conn: %v", customArgs)
+	}
+
+	short := desync.Strategy{
+		ID:   "short-max-conn",
+		Args: []string{"--no-domain", "-c", "768", "--split", "1"},
+	}
+	shortArgs := desync.BuildArgs("127.0.0.1", 18080, short)
+	if strings.Contains(strings.Join(shortArgs, " "), "--max-conn") {
+		t.Fatalf("added --max-conn alongside -c: %v", shortArgs)
 	}
 }

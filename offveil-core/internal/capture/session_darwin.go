@@ -37,8 +37,6 @@ func Start(cfg Config) (Session, error) {
 	if os.Geteuid() != 0 {
 		return nil, fmt.Errorf("privilege: TUN requires root")
 	}
-	cfg.SkipAdapter = true
-	cfg.ApplyRoutes = false
 
 	snap, err := TakeSnapshot()
 	if err != nil {

@@ -7,9 +7,10 @@ mod diagnostics;
 #[cfg(any(target_os = "macos", test))]
 mod payload;
 mod service;
+mod split_tunnel;
 mod tray_icon;
 
-use core_ipc::{DiagnosticsBundle, Status, TestReport};
+use core_ipc::{DiagnosticsBundle, SplitTunnelApp, SplitTunnelConfig, Status, TestReport};
 use service::BootstrapInfo;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -98,10 +99,12 @@ async fn get_status() -> Result<Status, String> {
 }
 
 #[tauri::command]
-async fn set_protection(enabled: bool) -> Result<Status, String> {
+async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String> {
+    let config_dir = split_tunnel::config_dir(&app);
     let result = run_blocking(move || {
         if enabled {
             service::start_installed()?;
+            split_tunnel::sync_pending_in_dir(&config_dir);
             core_ipc::start()
         } else {
             autoconnect::cancel_pending();
@@ -128,9 +131,11 @@ async fn set_protection(enabled: bool) -> Result<Status, String> {
 }
 
 #[tauri::command]
-async fn restart_protection() -> Result<Status, String> {
-    let result = run_blocking(|| {
+async fn restart_protection(app: AppHandle) -> Result<Status, String> {
+    let config_dir = split_tunnel::config_dir(&app);
+    let result = run_blocking(move || {
         service::start_installed()?;
+        split_tunnel::sync_pending_in_dir(&config_dir);
         core_ipc::restart()
     })
     .await;
@@ -362,7 +367,7 @@ fn set_win32_popup_mode(dark: bool) {
         // uxtheme!SetPreferredAppMode: Default=0 AllowDark=1 ForceDark=2 ForceLight=3
         let mode: i32 = if dark { 2 } else { 3 };
         unsafe {
-            let uxtheme = LoadLibraryA(b"uxtheme.dll\0".as_ptr());
+            let uxtheme = LoadLibraryA(c"uxtheme.dll".as_ptr().cast());
             if uxtheme.is_null() {
                 return;
             }
@@ -814,6 +819,29 @@ fn autostart_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn get_split_tunnel(app: AppHandle) -> Result<SplitTunnelConfig, String> {
+    run_blocking(move || split_tunnel::get_config(&app)).await
+}
+
+#[tauri::command]
+async fn set_split_tunnel(
+    app: AppHandle,
+    config: SplitTunnelConfig,
+) -> Result<SplitTunnelConfig, String> {
+    run_blocking(move || split_tunnel::set_config(&app, config)).await
+}
+
+#[tauri::command]
+async fn pick_split_tunnel_apps(app: AppHandle) -> Result<Vec<SplitTunnelApp>, String> {
+    run_blocking(move || split_tunnel::pick_apps(app)).await
+}
+
+#[tauri::command]
+async fn list_running_apps() -> Result<Vec<SplitTunnelApp>, String> {
+    run_blocking(split_tunnel::list_running_apps).await
+}
+
+#[tauri::command]
 fn autoconnect_is_enabled(app: AppHandle) -> bool {
     autoconnect::pref_enabled(&app)
 }
@@ -878,7 +906,11 @@ pub fn run() {
             autostart_is_enabled,
             autostart_set,
             autoconnect_is_enabled,
-            autoconnect_set
+            autoconnect_set,
+            get_split_tunnel,
+            set_split_tunnel,
+            pick_split_tunnel_apps,
+            list_running_apps
         ])
         .setup(move |app| {
             let tray = TrayIconBuilder::with_id(TRAY_ID)

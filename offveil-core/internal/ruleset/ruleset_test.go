@@ -68,24 +68,26 @@ func TestParseRejectsObsoleteAndInvalidNetworkPolicies(t *testing.T) {
 	for name, raw := range map[string]string{
 		"obsolete schema":          `{"version":6,"packages":[{"id":"old","default_enabled":true,"domains":["old.test"]}]}`,
 		"obsolete version":         `{"schema_version":2,"version":6,"network":{"control_hosts":["one.test","two.test"]}}`,
-		"missing controls":         `{"schema_version":3,"version":8,"packages":[]}`,
-		"restored packages":        `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"packages":[{"id":"obsolete","default_enabled":true,"domains":["obsolete.test"]}]}`,
-		"duplicate controls":       `{"schema_version":3,"version":8,"network":{"control_hosts":["ONE.test","one.test"]}}`,
-		"url as control":           `{"schema_version":3,"version":8,"network":{"control_hosts":["https://one.test","two.test"]}}`,
-		"unknown route":            `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"unknown"}]}}`,
-		"unsupported tunnel route": `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"tunnel"}]}}`,
-		"unsupported desync route": `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"desync"}]}}`,
-		"empty route":              `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"],"routes":[{"path":"direct"}]}}`,
-		"schema2":                  `{"schema_version":2,"version":8,"network":{"control_hosts":["one.test","two.test"]}}`,
-		"canary kind":              `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"other","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
-		"canary id":                `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"A B","kind":"persistent","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
-		"canary outside suffix":    `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"persistent","probe_hosts":["b.test"],"domain_suffix":["a.test"]}]}`,
-		"canary no hosts":          `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"crisis","probe_hosts":[],"domain_suffix":["a.test"]}]}`,
-		"duplicate canary":         `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"crisis","probe_hosts":["a.test"],"domain_suffix":["a.test"]},{"id":"a","kind":"crisis","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
-		"strategy path":            `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"strategies":[{"id":"s","args":["--fake-data","/etc/passwd"]}]}`,
-		"strategy platform":        `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"strategies":[{"id":"s","platform":"linux","args":["--split","1"]}]}`,
-		"poison ipv6":              `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"poison_ips":["::1"]}`,
-		"exclude url":              `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]},"exclude":["https://a.test"]}`,
+		"missing controls":         `{"schema_version":3,"version":9,"packages":[]}`,
+		"restored packages":        `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"packages":[{"id":"obsolete","default_enabled":true,"domains":["obsolete.test"]}]}`,
+		"duplicate controls":       `{"schema_version":3,"version":9,"network":{"control_hosts":["ONE.test","one.test"]}}`,
+		"url as control":           `{"schema_version":3,"version":9,"network":{"control_hosts":["https://one.test","two.test"]}}`,
+		"unknown route":            `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"unknown"}]}}`,
+		"unsupported tunnel route": `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"tunnel"}]}}`,
+		"unsupported desync route": `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["user.test"],"path":"desync"}]}}`,
+		"empty route":              `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"],"routes":[{"path":"direct"}]}}`,
+		"schema2":                  `{"schema_version":2,"version":9,"network":{"control_hosts":["one.test","two.test"]}}`,
+		"version8":                 `{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"]}}`,
+		"canary kind":              `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"other","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
+		"canary id":                `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"A B","kind":"persistent","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
+		"canary outside suffix":    `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"persistent","probe_hosts":["b.test"],"domain_suffix":["a.test"]}]}`,
+		"canary tls12 outside":     `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"persistent","probe_hosts":["a.test"],"tls12_hosts":["b.test"],"domain_suffix":["a.test"]}]}`,
+		"canary no hosts":          `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"crisis","probe_hosts":[],"domain_suffix":["a.test"]}]}`,
+		"duplicate canary":         `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"canaries":[{"id":"a","kind":"crisis","probe_hosts":["a.test"],"domain_suffix":["a.test"]},{"id":"a","kind":"crisis","probe_hosts":["a.test"],"domain_suffix":["a.test"]}]}`,
+		"strategy path":            `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"strategies":[{"id":"s","args":["--fake-data","/etc/passwd"]}]}`,
+		"strategy platform":        `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"strategies":[{"id":"s","platform":"linux","args":["--split","1"]}]}`,
+		"poison ipv6":              `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"poison_ips":["::1"]}`,
+		"exclude url":              `{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"]},"exclude":["https://a.test"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := ruleset.ParseDocument([]byte(raw)); err == nil {
@@ -96,7 +98,7 @@ func TestParseRejectsObsoleteAndInvalidNetworkPolicies(t *testing.T) {
 }
 
 func TestExplicitRoutesAndControlsAreIndependent(t *testing.T) {
-	doc, err := ruleset.ParseDocument([]byte(`{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test","three.test"],"routes":[{"domains":["EXACT.user.test"],"domain_suffix":[".local.test"],"path":"direct"}]},"packages":[]}`))
+	doc, err := ruleset.ParseDocument([]byte(`{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test","three.test"],"routes":[{"domains":["EXACT.user.test"],"domain_suffix":[".local.test"],"path":"direct"}]},"packages":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +114,13 @@ func TestExplicitRoutesAndControlsAreIndependent(t *testing.T) {
 }
 
 func TestCanaryGroupsAndExcludeAreNormalized(t *testing.T) {
-	doc, err := ruleset.ParseDocument([]byte(`{"schema_version":3,"version":8,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["direct.user.test"],"path":"direct"}]},
-		"canaries":[{"id":"chat","label":"Chat","kind":"persistent","probe_hosts":["WWW.Chat.test"],"domain_suffix":[".chat.test","cdn.test"]},{"id":"crisis","kind":"crisis","probe_hosts":["news.test"],"domain_suffix":["news.test"]}],
+	doc, err := ruleset.ParseDocument([]byte(`{"schema_version":3,"version":9,"network":{"control_hosts":["one.test","two.test"],"routes":[{"domains":["direct.user.test"],"path":"direct"}]},
+		"canaries":[{"id":"chat","label":"Chat","kind":"persistent","probe_hosts":["WWW.Chat.test"],"tls12_hosts":["UPDATES.chat.test","updates.chat.test"],"domain_suffix":[".chat.test","cdn.test"]},{"id":"crisis","kind":"crisis","probe_hosts":["news.test"],"domain_suffix":["news.test"]}],
 		"exclude":["*.games.test","GAMES.test"],"strategies":[{"id":"w","platform":"windows","args":["--split","1"]},{"id":"any","args":["--oob","1+s"]}],"poison_ips":["203.0.113.9"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := doc.CanariesOfKind(ruleset.CanaryPersistent); len(got) != 1 || !reflect.DeepEqual(got[0].ProbeHosts, []string{"www.chat.test"}) || !reflect.DeepEqual(got[0].DomainSuffix, []string{"chat.test", "cdn.test"}) {
+	if got := doc.CanariesOfKind(ruleset.CanaryPersistent); len(got) != 1 || !reflect.DeepEqual(got[0].ProbeHosts, []string{"www.chat.test"}) || !reflect.DeepEqual(got[0].TLS12Hosts, []string{"updates.chat.test"}) || !reflect.DeepEqual(got[0].DomainSuffix, []string{"chat.test", "cdn.test"}) {
 		t.Fatalf("persistent: %+v", got)
 	}
 	if !reflect.DeepEqual(doc.ExcludeSuffixes(), []string{"games.test", "direct.user.test"}) {

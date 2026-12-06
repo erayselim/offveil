@@ -16,16 +16,20 @@ func TestDefaultSafeStrategyDarwinOmitsFakeTTL(t *testing.T) {
 	}
 	want := []string{
 		"--no-domain",
-		"--split", "1",
+		"--timeout", "3",
+		"--split", "2",
 		"--tlsrec", "1+s",
 		"--mod-http", "h,d",
 		"--auto", "torst",
+		"--split", "2",
+		"--tlsrec", "0+sm",
+		"--auto", "torst,ssl_err",
 		"--oob", "1+s",
 	}
 	if !reflect.DeepEqual(s.Args, want) {
 		t.Fatalf("args=%v want %v", s.Args, want)
 	}
-	for _, forbid := range []string{"--fake", "--ttl", "--disorder", "--disoob", "--timeout"} {
+	for _, forbid := range []string{"--fake", "--ttl", "--disorder", "--disoob", "--udp-fake", "--def-ttl"} {
 		if containsArg(s.Args, forbid) {
 			t.Fatalf("darwin strategy must not contain %s: %s", forbid, strings.Join(s.Args, " "))
 		}
@@ -44,10 +48,19 @@ func TestScanCandidatesDarwinOmitsFakeTTL(t *testing.T) {
 	if cands[0].ID != desync.DefaultSafeStrategyDarwin().ID {
 		t.Fatalf("first=%s", cands[0].ID)
 	}
+	if cands[1].ID != "byedpi:split2-tlsrec" || cands[2].ID != "byedpi:split2-tlsrec-mid" {
+		t.Fatalf("expected tlsrec variants first after darwin-safe, got %s, %s", cands[1].ID, cands[2].ID)
+	}
+	if cands[len(cands)-1].ID != "byedpi:oob" {
+		t.Fatalf("expected --oob as last-resort candidate, got %s", cands[len(cands)-1].ID)
+	}
 	hasOOB := false
 	for _, s := range cands {
 		if desync.ContainsDarwinUnsupported(s.Args) {
 			t.Fatalf("%s uses a TTL operation: %v", s.ID, s.Args)
+		}
+		if !containsArg(s.Args, "--timeout") {
+			t.Fatalf("%s missing --timeout: %v", s.ID, s.Args)
 		}
 		if containsArg(s.Args, "--oob") {
 			hasOOB = true
@@ -69,9 +82,14 @@ func TestScanCandidatesDarwinOmitsFakeTTL(t *testing.T) {
 }
 
 func TestDarwinRejectsImplicitTTLFromCachedStrategies(t *testing.T) {
-	for _, arg := range []string{"--disorder", "--disorder=3+s", "-d1", "--disoob", "-q1", "--ttl=8", "-t8", "-f-1", "--timeout", "--timeout=3", "-T3", "--udp-fake=2"} {
+	for _, arg := range []string{"--disorder", "--disorder=3+s", "-d1", "--disoob", "-q1", "--ttl=8", "-t8", "-f-1", "--udp-fake=2", "--def-ttl=4", "-g4"} {
 		if !desync.ContainsDarwinUnsupported([]string{arg}) {
 			t.Errorf("Darwin accepted %q", arg)
+		}
+	}
+	for _, arg := range []string{"--timeout", "--timeout=3", "-T3"} {
+		if desync.ContainsDarwinUnsupported([]string{arg}) {
+			t.Errorf("Darwin rejected supported %q", arg)
 		}
 	}
 	for _, s := range desync.ScanCandidatesDarwin() {

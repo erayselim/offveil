@@ -68,6 +68,37 @@ pub struct Status {
     pub tunnel: Option<Value>,
     #[serde(default)]
     pub network: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_tunnel: Option<SplitTunnelSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitTunnelSummary {
+    pub mode: String,
+    pub app_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitTunnelApp {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitTunnelConfig {
+    #[serde(default = "default_split_tunnel_version")]
+    pub version: u32,
+    pub mode: String,
+    #[serde(default)]
+    pub apps: Vec<SplitTunnelApp>,
+}
+
+fn default_split_tunnel_version() -> u32 {
+    1
 }
 
 impl Status {
@@ -85,6 +116,7 @@ impl Status {
             health: None,
             tunnel: None,
             network: None,
+            split_tunnel: None,
         }
     }
 }
@@ -438,6 +470,26 @@ pub struct DiagnosticsBundle {
     pub note: Option<String>,
 }
 
+/// Fetch per-app split-tunnel configuration from offveil-core.
+pub fn split_tunnel_get() -> Result<SplitTunnelConfig, String> {
+    let v = call("split_tunnel_get", None)?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Persist and apply per-app split-tunnel configuration in offveil-core.
+pub fn split_tunnel_set(cfg: &SplitTunnelConfig) -> Result<SplitTunnelConfig, String> {
+    let params = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    let v = call_with(
+        "split_tunnel_set",
+        Some(params),
+        CallOpts {
+            timeout: Duration::from_secs(if cfg!(unix) { 45 } else { 30 }),
+            busy_retries: 20,
+        },
+    )?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
 /// Stop protection if needed, then ask the demand-start service to exit (UI quit).
 pub fn shutdown() -> Result<(), String> {
     let _ = call_with(
@@ -475,6 +527,25 @@ mod tests {
         assert!(output.get("transition").is_none());
         let stopped = serde_json::to_value(Status::stopped()).unwrap();
         assert!(stopped.get("transition").is_none());
+        assert!(stopped.get("split_tunnel").is_none());
+    }
+
+    #[test]
+    fn status_bridge_deserializes_split_tunnel_summary() {
+        let input = serde_json::json!({
+            "state": "active",
+            "protection": true,
+            "summary": "Aktif",
+            "split_tunnel": { "mode": "exclusive", "app_count": 2 }
+        });
+        let status: Status = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            status.split_tunnel,
+            Some(SplitTunnelSummary {
+                mode: "exclusive".into(),
+                app_count: 2,
+            })
+        );
     }
 
     #[test]

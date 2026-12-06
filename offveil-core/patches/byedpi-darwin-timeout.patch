@@ -1,0 +1,159 @@
+diff --git a/conev.c b/conev.c
+index af0fab4..d87538d 100644
+--- a/conev.c
++++ b/conev.c
+@@ -271,6 +271,9 @@ void set_timer(struct poolhd *pool, struct eval *val, long ms)
+     }
+     struct eval *next = 0, *prev = pool->tv_end;
+     val->tv_ms = time_ms() + ms;
++#if defined(__APPLE__)
++    val->tv_type = TV_DELAY;
++#endif
+     
+     while (prev && prev->tv_ms >= val->tv_ms) {
+         next = prev;
+diff --git a/conev.h b/conev.h
+index 88b091a..3aa7a0f 100644
+--- a/conev.h
++++ b/conev.h
+@@ -54,6 +54,11 @@ typedef int (*evcb_t)(struct poolhd *, struct eval *, int);
+ #define FLAG_CONN 4
+ #define FLAG_HTTP 8
+ 
++#if defined(__APPLE__)
++#define TV_DELAY 0
++#define TV_RESP_TIMEOUT 1
++#endif
++
+ struct buffer {
+     size_t size;
+     unsigned int offset;
+@@ -69,6 +74,9 @@ struct eval {
+     evcb_t cb;
+     
+     long tv_ms;
++#if defined(__APPLE__)
++    short tv_type;
++#endif
+     struct eval *tv_next, *tv_prev;
+     
+     struct eval *pair;
+diff --git a/extend.c b/extend.c
+index bb19a0f..77764af 100644
+--- a/extend.c
++++ b/extend.c
+@@ -39,6 +39,12 @@ static int set_timeout(int fd, unsigned int s)
+         uniperror("setsockopt TCP_MAXRT");
+         return -1;
+     }
++    #elif defined(__APPLE__) && defined(TCP_RXT_CONNDROPTIME)
++    int sec = (int)s;
++    if (setsockopt(fd, IPPROTO_TCP,
++            TCP_RXT_CONNDROPTIME, (char *)&sec, sizeof(sec))) {
++        uniperror("setsockopt TCP_RXT_CONNDROPTIME");
++    }
+     #endif
+     #endif
+     return 0;
+@@ -367,7 +373,7 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val, bool clie
+ }
+ 
+ 
+-static int on_torst(struct poolhd *pool, struct eval *val)
++int on_torst(struct poolhd *pool, struct eval *val)
+ {
+     if (on_trigger(DETECT_TORST, pool, val, true) == 0) {
+         return 0;
+@@ -541,6 +547,14 @@ ssize_t tcp_send_hook(struct poolhd *pool,
+         }
+     }
+     remote->pair->round_sent += sn;
++#if defined(__APPLE__)
++    if (remote->flag == FLAG_CONN && params.timeout && !remote->recv_count
++            && !(*wait) && sn > 0 && (size_t)sn >= (size_t)(*n - off)
++            && !remote->tv_ms) {
++        set_timer(pool, remote, (long)params.timeout * 1000L);
++        remote->tv_type = TV_RESP_TIMEOUT;
++    }
++#endif
+     return sn;
+ }
+ 
+@@ -570,6 +584,12 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
+         return -1;
+     }
+     val->recv_count += n;
++#if defined(__APPLE__)
++    if (val->flag == FLAG_CONN && val->tv_ms && val->tv_type == TV_RESP_TIMEOUT) {
++        remove_timer(pool, val);
++        val->tv_type = TV_DELAY;
++    }
++#endif
+     if (val->round_sent == 0) {
+         val->round_count++;
+         val->pair->round_sent = 0;
+diff --git a/extend.h b/extend.h
+index 62f0844..6739e9d 100644
+--- a/extend.h
++++ b/extend.h
+@@ -19,6 +19,10 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
+         
+ ssize_t udp_hook(struct eval *val, 
+         char *buffer, ssize_t n, const union sockaddr_u *dst);
++
++#if defined(__APPLE__)
++int on_torst(struct poolhd *pool, struct eval *val);
++#endif
+     
+ static bool check_l34(struct desync_params *dp, int st, const union sockaddr_u *dst);
+ 
+diff --git a/params.h b/params.h
+index 72366f4..da49a63 100644
+--- a/params.h
++++ b/params.h
+@@ -20,6 +20,8 @@
+ #if defined(__linux__) || defined(_WIN32)
+ #define FAKE_SUPPORT 1
+ #define TIMEOUT_SUPPORT 1
++#elif defined(__APPLE__)
++#define TIMEOUT_SUPPORT 1
+ #endif
+ 
+ #define OFFSET_END 1
+diff --git a/proxy.c b/proxy.c
+index ba8f582..c0beff6 100644
+--- a/proxy.c
++++ b/proxy.c
+@@ -450,6 +450,15 @@ int create_conn(struct poolhd *pool,
+         close(sfd);
+         return -1;
+     }
++#if defined(__APPLE__) && defined(TCP_CONNECTIONTIMEOUT)
++    if (params.timeout) {
++        int sec = (int)params.timeout;
++        if (setsockopt(sfd, IPPROTO_TCP,
++                TCP_CONNECTIONTIMEOUT, (char *)&sec, sizeof(sec))) {
++            uniperror("setsockopt TCP_CONNECTIONTIMEOUT");
++        }
++    }
++#endif
+     if (LOG_ENABLED) {
+         INIT_ADDR_STR((*dst));
+         LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 
+@@ -686,6 +695,16 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
+ {
+     ssize_t n = 0;
+     struct eval *pair = val->pair;
++#if defined(__APPLE__)
++    if (etype == POLLTIMEOUT && val->flag == FLAG_CONN && val->tv_type == TV_RESP_TIMEOUT) {
++        val->tv_type = TV_DELAY;
++        if (!pair) {
++            return -1;
++        }
++        LOG(LOG_S, "response timeout (fd=%d)\n", val->fd);
++        return on_torst(pool, val);
++    }
++#endif
+     
+     if (etype & POLLOUT || etype == POLLTIMEOUT) {
+         LOG(LOG_S, "pollout (fd=%d)\n", val->fd);

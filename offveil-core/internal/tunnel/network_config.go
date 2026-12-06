@@ -196,6 +196,10 @@ func appendNetworkProvider(cfg map[string]any, p BuildParams) error {
 		if p.WARP.EndpointIPv4 != "" {
 			host, port = splitHostPort(p.WARP.EndpointIPv4, 2408)
 		}
+		useRelay := p.WARPPeerOverride != ""
+		if useRelay {
+			host, port = splitHostPort(p.WARPPeerOverride, 2408)
+		}
 		var addresses []string
 		for _, address := range []string{p.WARP.AddressIPv4, p.WARP.AddressIPv6} {
 			if address == "" {
@@ -212,7 +216,9 @@ func appendNetworkProvider(cfg map[string]any, p BuildParams) error {
 		}
 		endpoint := map[string]any{"type": "wireguard", "tag": "tunnel", "system": false, "mtu": 1280, "address": addresses, "private_key": p.WARP.PrivateKey,
 			"peers": []any{map[string]any{"address": host, "port": port, "public_key": p.WARP.PeerPublicKey, "allowed_ips": []string{"0.0.0.0/0", "::/0"}, "reserved": []int{int(p.WARP.Reserved[0]), int(p.WARP.Reserved[1]), int(p.WARP.Reserved[2])}}}}
-		if p.EgressInterface != "" {
+		// Loopback relay traffic must remain unpinned; the relay binds its own
+		// physical upstream socket to EgressInterface.
+		if p.EgressInterface != "" && !useRelay {
 			endpoint["bind_interface"] = p.EgressInterface
 		}
 		cfg["endpoints"] = []any{endpoint}

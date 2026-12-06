@@ -8,15 +8,25 @@ import (
 	"io"
 	"net"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 	"golang.org/x/net/proxy"
 )
 
 // ProbeTLS connects to host:443 through the desync SOCKS and classifies the outcome.
 // Classification mirrors ByeDPI --auto triggers: torst → timeout|reset, ssl_err, ok.
 func (s *session) ProbeTLS(host string) FailSignal {
+	return s.probeTLSVersion(host, 0)
+}
+
+// ProbeTLS12 connects to host:443 through the desync SOCKS pinned to TLS 1.2
+// so DPI that inspects plaintext TLS 1.2 server certificates is detected.
+func (s *session) ProbeTLS12(host string) FailSignal {
+	return s.probeTLSVersion(host, tls.VersionTLS12)
+}
+
+func (s *session) probeTLSVersion(host string, maxVersion uint16) FailSignal {
 	at := time.Now().UTC()
 	sig := FailSignal{
 		Target:     host,
@@ -53,7 +63,7 @@ func (s *session) ProbeTLS(host string) FailSignal {
 		dialHost = addr.String()
 	}
 
-	err := tlsViaSOCKS(ctx, s.socks, dialHost, host)
+	err := tlsViaSOCKS(ctx, s.socks, dialHost, host, maxVersion)
 	if err == nil {
 		sig.Class = FailOK
 		s.recordProbe(sig)
@@ -66,7 +76,7 @@ func (s *session) ProbeTLS(host string) FailSignal {
 }
 
 // tlsViaSOCKS dials dialHost:443 via SOCKS; TLS SNI uses serverName (may differ when dialHost is an IP).
-func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) error {
+func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, maxVersion uint16) error {
 	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		return fmt.Errorf("socks dialer: %w", err)
@@ -95,6 +105,7 @@ func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) er
 	cfg := &tls.Config{
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS12,
+		MaxVersion: maxVersion,
 	}
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
@@ -109,24 +120,11 @@ func classifyDialErr(err error) FailClass {
 	if err == nil {
 		return FailOK
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if neterr.IsTimeout(err) {
 		return FailTimeout
 	}
-
-	var op *net.OpError
-	if errors.As(err, &op) {
-		if op.Timeout() {
-			return FailTimeout
-		}
-		if errors.Is(op.Err, syscall.ECONNRESET) || errors.Is(op.Err, syscall.ECONNABORTED) {
-			return FailReset
-		}
-		msg := strings.ToLower(op.Err.Error())
-		if strings.Contains(msg, "forcibly closed") ||
-			strings.Contains(msg, "connection reset") ||
-			strings.Contains(msg, "wsarecv") {
-			return FailReset
-		}
+	if neterr.IsReset(err) {
+		return FailReset
 	}
 
 	msg := strings.ToLower(err.Error())
@@ -137,6 +135,7 @@ func classifyDialErr(err error) FailClass {
 		return FailTimeout
 	case strings.Contains(msg, "connection reset"),
 		strings.Contains(msg, "forcibly closed"),
+		strings.Contains(msg, "connection aborted"),
 		strings.Contains(msg, "broken pipe"):
 		return FailReset
 	case strings.Contains(msg, "tls:"),
@@ -147,10 +146,6 @@ func classifyDialErr(err error) FailClass {
 		return FailSSLErr
 	}
 
-	var te interface{ Timeout() bool }
-	if errors.As(err, &te) && te.Timeout() {
-		return FailTimeout
-	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		// Early close after ClientHello ≈ DPI reset (ByeDPI torst).
 		return FailReset

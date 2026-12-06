@@ -10,9 +10,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { X } from "lucide-react";
+import { ChevronRight, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { AppearancePage } from "@/components/appearance-page";
+import { SplitTunnelPage } from "@/components/split-tunnel-page";
 import {
   ChevronDownIcon,
   type ChevronDownIconHandle,
@@ -67,6 +68,15 @@ import {
   updateFootLabel,
   type Locale,
 } from "./i18n";
+import {
+  DEFAULT_SPLIT_TUNNEL_CONFIG,
+  formatSplitTunnelTriggerLabel,
+  getSplitTunnel,
+  setSplitTunnel,
+  splitTunnelSummaryMatches,
+  type SplitTunnelConfig,
+  type SplitTunnelSummary,
+} from "./split-tunnel";
 import { UpdateFlowDialog } from "./update-dialog";
 import { isUpdateActionPhase, isUpdateBusyPhase } from "./updates";
 import { useAppUpdates } from "./use-app-updates";
@@ -113,6 +123,7 @@ type Status = {
   last_error?: string | null;
   tunnel?: { retry_hint?: boolean; up?: boolean } | null;
   network?: NetworkStatus | null;
+  split_tunnel?: SplitTunnelSummary | null;
 };
 
 type TestReport = {
@@ -130,7 +141,7 @@ type DiagnosticsBundle = {
 };
 
 type UiPhase = "loading" | "setup" | "ready" | "busy" | "error";
-type Panel = "home" | "settings" | "appearance";
+type Panel = "home" | "settings" | "appearance" | "split-tunnel";
 type BusyKind = "connect" | "disconnect" | "refresh" | "reset" | null;
 
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
@@ -272,10 +283,17 @@ export default function App() {
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>("home");
+  const [splitTunnel, setSplitTunnelState] = useState<SplitTunnelConfig>(
+    DEFAULT_SPLIT_TUNNEL_CONFIG,
+  );
+  const [splitTunnelSaving, setSplitTunnelSaving] = useState(false);
+  const [splitTunnelError, setSplitTunnelError] = useState<string | null>(null);
   const [quitOpen, setQuitOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetHint, setResetHint] = useState(false);
   const statusRequestRef = useRef<Promise<Status | null> | null>(null);
+  const splitTunnelSaveSeqRef = useRef(0);
+  const splitTunnelSavingRef = useRef(false);
   const resetHintTimer = useRef<number | null>(null);
   const paletteIconRef = useRef<PaletteIconHandle>(null);
   const settingsIconRef = useRef<SettingsIconHandle>(null);
@@ -342,7 +360,9 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || panel === "home" || quitOpen) return;
+      if (e.defaultPrevented || e.key !== "Escape" || panel === "home" || quitOpen) {
+        return;
+      }
       e.preventDefault();
       setPanel("home");
     };
@@ -380,6 +400,41 @@ export default function App() {
       cancelled = true;
       for (const unlisten of unlisteners) unlisten();
     };
+  }, []);
+
+  const refreshSplitTunnel = useCallback(async () => {
+    if (splitTunnelSavingRef.current) return;
+    const seq = splitTunnelSaveSeqRef.current;
+    try {
+      const cfg = await getSplitTunnel();
+      if (!splitTunnelSavingRef.current && splitTunnelSaveSeqRef.current === seq) {
+        setSplitTunnelState(cfg);
+      }
+    } catch {
+      /* keep current state */
+    }
+  }, []);
+
+  const onSaveSplitTunnel = useCallback(async (next: SplitTunnelConfig) => {
+    const seq = ++splitTunnelSaveSeqRef.current;
+    splitTunnelSavingRef.current = true;
+    setSplitTunnelSaving(true);
+    setSplitTunnelError(null);
+    try {
+      const applied = await setSplitTunnel(next);
+      if (splitTunnelSaveSeqRef.current === seq) {
+        setSplitTunnelState(applied);
+      }
+    } catch (e) {
+      if (splitTunnelSaveSeqRef.current === seq) {
+        setSplitTunnelError(String(e));
+      }
+    } finally {
+      if (splitTunnelSaveSeqRef.current === seq) {
+        splitTunnelSavingRef.current = false;
+        setSplitTunnelSaving(false);
+      }
+    }
   }, []);
 
   const refreshStatus = useCallback(() => {
@@ -441,11 +496,35 @@ export default function App() {
       } catch {
         /* keep default on */
       }
+      if (!cancelled) {
+        await refreshSplitTunnel();
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [refreshStatus]);
+  }, [refreshSplitTunnel, refreshStatus]);
+
+  const statusSplitMode = status?.split_tunnel?.mode;
+  const statusSplitCount = status?.split_tunnel?.app_count;
+
+  useEffect(() => {
+    if (splitTunnelSavingRef.current) return;
+    if (statusSplitMode === undefined || statusSplitCount === undefined) return;
+    if (
+      !splitTunnelSummaryMatches(splitTunnel, {
+        mode: statusSplitMode,
+        app_count: statusSplitCount,
+      })
+    ) {
+      void refreshSplitTunnel();
+    }
+  }, [
+    statusSplitMode,
+    statusSplitCount,
+    splitTunnel,
+    refreshSplitTunnel,
+  ]);
 
   useStatusPolling((phase === "ready" || phase === "error") && !busy, refreshStatus);
 
@@ -465,6 +544,7 @@ export default function App() {
       setBootstrap(b);
       if (b.pipe_ok) {
         await refreshStatus();
+        void refreshSplitTunnel();
       } else {
         setPhase("setup");
         setError(m.setupDoneNoPipe);
@@ -490,6 +570,7 @@ export default function App() {
       const s = await invoke<Status>("set_protection", { enabled: next });
       setStatus(s);
       setPhase("ready");
+      if (next) void refreshSplitTunnel();
     } catch (e) {
       const b = await invoke<BootstrapInfo>("probe_bootstrap");
       setBootstrap(b);
@@ -516,6 +597,7 @@ export default function App() {
       setTestNote(null);
       setDiagNote(null);
       setPhase("ready");
+      void refreshSplitTunnel();
     } catch (e) {
       if (isNeedsInstallError(e)) {
         setPhase("setup");
@@ -668,6 +750,11 @@ export default function App() {
   const padOn = on || broken;
   const connection = connectionState(status);
   const reconnecting = connection === "reconnecting" || connection === "connecting" || connection === "disconnecting";
+  const splitTriggerLabel = formatSplitTunnelTriggerLabel(splitTunnel, {
+    all: m.splitTunnelSummaryAll,
+    inclusive: m.splitTunnelSummaryInclusive,
+    exclusive: m.splitTunnelSummaryExclusive,
+  });
 
   return (
     <TooltipProvider>
@@ -738,6 +825,32 @@ export default function App() {
                       <h2>{title}</h2>
                       <p>{hint}</p>
                     </div>
+                    <button
+                      type="button"
+                      className={
+                        splitTunnel.mode !== "all"
+                          ? "split-trigger is-active"
+                          : "split-trigger"
+                      }
+                      aria-label={`${m.splitTunnel}: ${splitTriggerLabel}`}
+                      onClick={() => {
+                        setSplitTunnelError(null);
+                        setPanel("split-tunnel");
+                        void refreshSplitTunnel();
+                      }}
+                    >
+                      {splitTunnel.mode !== "all" && (
+                        <span className="split-trigger-dot" aria-hidden="true" />
+                      )}
+                      <span className="split-trigger-label">
+                        {splitTriggerLabel}
+                      </span>
+                      <ChevronRight
+                        className="split-trigger-chevron"
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      />
+                    </button>
                   </section>
 
                   <footer className="flex shrink-0 flex-col gap-4 px-8 pt-4">
@@ -834,6 +947,17 @@ export default function App() {
                   onAppIconChange={setAppIcon}
                   onBack={() => setPanel("home")}
                   m={m}
+                />
+              )}
+
+              {panel === "split-tunnel" && (
+                <SplitTunnelPage
+                  config={splitTunnel}
+                  saving={splitTunnelSaving}
+                  error={splitTunnelError}
+                  m={m}
+                  onSave={onSaveSplitTunnel}
+                  onBack={() => setPanel("home")}
                 />
               )}
             </PanelFrame>

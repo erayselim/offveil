@@ -45,6 +45,12 @@ func (netsetupCtl) Flush() error {
 	return runKillallHUP()
 }
 
+func getDNSArgs(service string) []string {
+	return []string{"-getdnsservers", service}
+}
+
+func listOrderArgs() []string { return []string{"-listnetworkserviceorder"} }
+
 var runNetsetup = func(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

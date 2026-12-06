@@ -6,7 +6,7 @@ import "fmt"
 
 type leakGuard struct{}
 
-func newLeakGuard(stubHost string, tunLUID, egressLUID uint64) (*leakGuard, error) {
+func newLeakGuard(_ string, _, _ uint64) (*leakGuard, error) {
 	return nil, fmt.Errorf("dns leak guard is Windows-only")
 }
 

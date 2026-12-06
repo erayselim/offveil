@@ -128,16 +128,23 @@ type Config struct {
 	// Selective starts the 1.1 gateway: local desync for IPv4 web traffic,
 	// optional tunnel only for listed groups, everything else direct.
 	Selective          bool
+	DesyncFallback     bool
 	Groups             []GroupRoute
 	GroupPaths         map[string]string
 	ExcludeSuffixes    []string
 	QuicRejectSuffixes []string
+	QuicRejectAll      bool
 	// TunnelProvider is WARP or Reality when a verified tunnel should be
 	// available to group selectors. Empty keeps the gateway local-only.
 	TunnelProvider ProviderID
 	// WARPProfile is a preflighted profile; startup never registers WARP.
 	WARPProfile *WARPProfile
-	clash       *clashControl
+	// SplitTunnelMode is "", "all", "inclusive", or "exclusive".
+	SplitTunnelMode string
+	// SplitRuleSetPath is the local sing-box source rule-set JSON path when
+	// SplitTunnelMode is "inclusive" or "exclusive".
+	SplitRuleSetPath string
+	clash            *clashControl
 }
 
 // DefaultConfig returns selective-tunnel defaults.
@@ -214,8 +221,10 @@ type Info struct {
 	DNSMode         string            `json:"dns_mode,omitempty"`
 	// Selective gateway facts.
 	TunnelAvailable bool              `json:"tunnel_available,omitempty"`
+	DesyncFallback  bool              `json:"desync_fallback,omitempty"`
 	GroupPaths      map[string]string `json:"group_paths,omitempty"`
 	WARPEndpoint    string            `json:"warp_endpoint,omitempty"`
+	WARPNoise       bool              `json:"warp_noise,omitempty"`
 	StderrClass     string            `json:"stderr_class,omitempty"`
 }
 
@@ -225,5 +234,6 @@ type Session interface {
 	SocksAddr() string
 	ProviderID() ProviderID
 	ProbeTLS(host string) FailSignal
+	ProbeTLS12(host string) FailSignal
 	Close() error
 }

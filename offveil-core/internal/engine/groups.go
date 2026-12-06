@@ -17,14 +17,19 @@ const (
 	groupRetryInterval    = 10 * time.Minute
 	crisisEvery           = 5 // monitor rounds between crisis-group checks
 	tunnelPrepareBudget   = 60 * time.Second
+	rebuildFailCooldown   = 2 * time.Minute
 )
 
 type groupState struct {
 	ID, Label, Kind string
 	Hosts           []string
+	TLS12Hosts      []string
 	Suffixes        []string
 	Path            string
 	Class           string
+	FailedHost      string
+	FailedMode      string
+	TLS12Class      string
 	OK              bool
 	Checked         bool
 	Failures        int
@@ -45,15 +50,36 @@ type GroupHealth struct {
 	Checked     bool   `json:"checked"`
 	Unreachable bool   `json:"unreachable,omitempty"`
 	Class       string `json:"class,omitempty"`
+	FailedHost  string `json:"failed_host,omitempty"`
+	TLS12Class  string `json:"tls12_class,omitempty"`
 	CheckedAt   string `json:"checked_at,omitempty"`
+}
+
+type groupProbeTarget struct {
+	id         string
+	hosts      []string
+	tls12Hosts []string
+}
+
+type groupProbeResult struct {
+	Class      tunnel.FailClass
+	FailedHost string
+	FailedMode string
+	TLS12Class tunnel.FailClass
 }
 
 func (e *Engine) initGroupsLocked(doc ruleset.Document) {
 	e.groups = nil
 	for _, group := range doc.Canaries {
-		e.groups = append(e.groups, &groupState{ID: group.ID, Label: group.Label, Kind: group.Kind,
-			Hosts: append([]string(nil), group.ProbeHosts...), Suffixes: append([]string(nil), group.DomainSuffix...),
-			Path: tunnel.PathDesync})
+		e.groups = append(e.groups, &groupState{
+			ID:         group.ID,
+			Label:      group.Label,
+			Kind:       group.Kind,
+			Hosts:      append([]string(nil), group.ProbeHosts...),
+			TLS12Hosts: append([]string(nil), group.TLS12Hosts...),
+			Suffixes:   append([]string(nil), group.DomainSuffix...),
+			Path:       tunnel.PathDesync,
+		})
 	}
 }
 
@@ -85,7 +111,13 @@ func (e *Engine) groupLocked(id string) *groupState {
 func (e *Engine) canaryGroupsLocked() []ruleset.CanaryGroup {
 	var out []ruleset.CanaryGroup
 	for _, g := range e.groups {
-		out = append(out, ruleset.CanaryGroup{ID: g.ID, Kind: g.Kind, ProbeHosts: g.Hosts, DomainSuffix: g.Suffixes})
+		out = append(out, ruleset.CanaryGroup{
+			ID:           g.ID,
+			Kind:         g.Kind,
+			ProbeHosts:   append([]string(nil), g.Hosts...),
+			TLS12Hosts:   append([]string(nil), g.TLS12Hosts...),
+			DomainSuffix: append([]string(nil), g.Suffixes...),
+		})
 	}
 	return out
 }
@@ -97,23 +129,98 @@ func (e *Engine) groupHealthLocked() []GroupHealth {
 		if e.layer != layerSelective {
 			path = "direct"
 		}
-		out = append(out, GroupHealth{ID: g.ID, Label: g.Label, Kind: g.Kind, Path: path, Healthy: g.OK,
-			Checked: g.Checked, Unreachable: g.Unreachable, Class: g.Class, CheckedAt: g.CheckedAt})
+		out = append(out, GroupHealth{
+			ID:          g.ID,
+			Label:       g.Label,
+			Kind:        g.Kind,
+			Path:        path,
+			Healthy:     g.OK,
+			Checked:     g.Checked,
+			Unreachable: g.Unreachable,
+			Class:       g.Class,
+			FailedHost:  g.FailedHost,
+			TLS12Class:  g.TLS12Class,
+			CheckedAt:   g.CheckedAt,
+		})
 	}
 	return out
 }
 
-// probeGroups measures each due group's first host through the live gateway.
-func probeGroups(session tunnel.Session, groups []*groupState) map[string]tunnel.FailSignal {
-	out := make(map[string]tunnel.FailSignal, len(groups))
+func probeTarget(g *groupState) groupProbeTarget {
+	return groupProbeTarget{
+		id:         g.ID,
+		hosts:      append([]string(nil), g.Hosts...),
+		tls12Hosts: append([]string(nil), g.TLS12Hosts...),
+	}
+}
+
+// probeGroup measures all hosts of a group (default TLS plus any configured
+// TLS 1.2 hosts) with bounded concurrency.
+func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResult {
+	type check struct {
+		host  string
+		tls12 bool
+		sig   tunnel.FailSignal
+	}
+	checks := make([]check, 0, len(target.hosts)+len(target.tls12Hosts))
+	for _, host := range target.hosts {
+		checks = append(checks, check{host: host})
+	}
+	for _, host := range target.tls12Hosts {
+		checks = append(checks, check{host: host, tls12: true})
+	}
+	if len(checks) == 0 {
+		return groupProbeResult{Class: tunnel.FailOK}
+	}
+	slots := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i := range checks {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if checks[i].tls12 {
+				checks[i].sig = session.ProbeTLS12(checks[i].host)
+			} else {
+				checks[i].sig = session.ProbeTLS(checks[i].host)
+			}
+		})
+	}
+	wg.Wait()
+	res := groupProbeResult{Class: tunnel.FailOK}
+	if len(target.tls12Hosts) > 0 {
+		res.TLS12Class = tunnel.FailOK
+	}
+	for _, c := range checks {
+		if c.tls12 && c.sig.Class != tunnel.FailOK && res.TLS12Class == tunnel.FailOK {
+			res.TLS12Class = c.sig.Class
+		}
+		if c.sig.Class != tunnel.FailOK && res.Class == tunnel.FailOK {
+			res.Class = c.sig.Class
+			res.FailedHost = c.host
+			if c.tls12 {
+				res.FailedMode = "tls12"
+			} else {
+				res.FailedMode = "tls13"
+			}
+		}
+	}
+	return res
+}
+
+// probeGroups measures each due group's hosts (including TLS 1.2 targets)
+// through the live gateway.
+func probeGroups(session tunnel.Session, targets []groupProbeTarget) map[string]groupProbeResult {
+	out := make(map[string]groupProbeResult, len(targets))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for _, g := range groups {
-		host := g.Hosts[0]
+	slots := make(chan struct{}, 4)
+	for _, target := range targets {
 		wg.Go(func() {
-			sig := session.ProbeTLS(host)
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			res := probeGroup(session, target)
 			mu.Lock()
-			out[g.ID] = sig
+			out[target.id] = res
 			mu.Unlock()
 		})
 	}
@@ -133,6 +240,7 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		return
 	}
 	g.LastEscalation = time.Now()
+	target := probeTarget(g)
 	session, ctx := e.tun, e.sessionContextLocked()
 	selective, hasTunnel := session.(tunnel.SelectiveSession)
 	hasTunnel = hasTunnel && selective.TunnelAvailable()
@@ -148,6 +256,19 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 	e.mu.Unlock()
 
 	if !hasTunnel {
+		e.mu.Lock()
+		inCooldown := !e.lastRebuildFail.IsZero() && time.Since(e.lastRebuildFail) < rebuildFailCooldown
+		e.mu.Unlock()
+		if inCooldown {
+			e.mu.Lock()
+			if e.currentSessionLocked(generation) {
+				g.Unreachable, e.groupWork = true, false
+				e.refreshNetworkStatusLocked()
+				e.publishOperationLocked("")
+			}
+			e.mu.Unlock()
+			return
+		}
 		pctx, cancel := context.WithTimeout(ctx, tunnelPrepareBudget)
 		provider, profile, trials, err := prepare(pctx, cfg, scope)
 		cancel()
@@ -188,23 +309,25 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		e.mu.Unlock()
 		return
 	}
-	sig := session.ProbeTLS(g.Hosts[0])
+	res := probeGroup(session, target)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.groupWork = false
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	g.Path, g.Class, g.CheckedAt = tunnel.PathTunnel, string(sig.Class), time.Now().UTC().Format(time.RFC3339)
+	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = tunnel.PathTunnel, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class)
+	g.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()
 	}
-	if sig.Class == tunnel.FailOK {
+	e.syncDNSQUICDropLocked()
+	if res.Class == tunnel.FailOK {
 		g.OK, g.Failures, g.Unreachable = true, 0, false
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_tunneled", Target: id})
 	} else {
 		g.OK, g.Unreachable = false, true
-		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(sig.Class)})
+		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(res.Class)})
 	}
 	e.refreshNetworkStatusLocked()
 	e.publishOperationLocked("")
@@ -241,11 +364,20 @@ func (e *Engine) rebuildGatewayLocked(next tunnel.Config) bool {
 		return true
 	}
 	if start(next) {
+		e.lastRebuildFail = time.Time{}
+		e.syncSplitTrackerForTunnelLocked(next)
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_rebuilt", Provider: string(next.TunnelProvider)})
 		return true
 	}
-	if previous != nil && start(*previous) {
-		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_restored"})
+	e.lastRebuildFail = time.Now()
+	if previous != nil {
+		for range 2 {
+			if start(*previous) {
+				e.syncSplitTrackerForTunnelLocked(*previous)
+				e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_restored"})
+				break
+			}
+		}
 	}
 	return false
 }

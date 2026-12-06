@@ -17,6 +17,7 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("OFFVEIL_NETWORK_BG", "0")
 	_ = os.Setenv("OFFVEIL_RULESET_SKIP_UPDATE", "1")
 	_ = os.Setenv("OFFVEIL_RULESET_CACHE", filepath.Join(dir, "ruleset-cache"))
+	_ = os.Setenv("OFFVEIL_SPLIT_TUNNEL_PATH", filepath.Join(dir, "split-tunnel.json"))
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

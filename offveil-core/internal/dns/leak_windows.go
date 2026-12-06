@@ -93,7 +93,7 @@ func (g *leakGuard) Close() error {
 		return nil
 	}
 	var first error
-	if err := g.restoreEgress(); err != nil && first == nil {
+	if err := g.restoreEgress(); err != nil {
 		first = err
 	}
 	if err := g.restoreTun(); err != nil && first == nil {

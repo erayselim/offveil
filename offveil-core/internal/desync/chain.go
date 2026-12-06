@@ -16,8 +16,23 @@ const PassThroughSuffix = "+pass"
 // or on a missing ServerHello. ByeDPI reconnects and replays the request.
 const autoTriggers = "torst,ssl_err"
 
+// autoModePostResp enables ByeDPI post_resp (-L 1) so resets arriving after
+// ServerHello (e.g. plaintext TLS 1.2 server certificate inspection) still
+// advance to the next strategy group.
+const autoModePostResp = "1"
+
+// defaultCacheTTL caps ByeDPI's per-IP strategy cache to 5 minutes instead of
+// its 28-hour default (100800s), preventing transient resets on shared CDN IPs
+// from sticking to a fallback group.
+const defaultCacheTTL = "300"
+
 // globalFlags are ByeDPI options that apply to the whole process, not a group.
-var globalFlags = map[string]bool{"--no-domain": false, "-N": false, "--timeout": true, "-T": true}
+var globalFlags = map[string]bool{
+	"--no-domain": false, "-N": false,
+	"--timeout": true, "-T": true,
+	"--auto-mode": true, "-L": true,
+	"--cache-ttl": true, "-u": true,
+}
 
 // PassThroughFirst inserts an empty first group. Detection relies on ByeDPI's
 // own triggers, so blocked destinations get the strategy on the same
@@ -44,8 +59,41 @@ func PassThroughFirst(s Strategy) Strategy {
 	if len(groups) == 0 {
 		return s
 	}
+	if !hasFlag(globals, "--auto-mode", "-L") {
+		globals = append(globals, "--auto-mode", autoModePostResp)
+	}
+	if !hasFlag(globals, "--cache-ttl", "-u") {
+		globals = append(globals, "--cache-ttl", defaultCacheTTL)
+	}
 	args := append(append(globals, "--auto", autoTriggers), groups...)
 	return Strategy{ID: s.ID + PassThroughSuffix, Args: args, Note: "pass-through first; " + s.Note}
+}
+
+// StripPassThrough removes the wrapper added by PassThroughFirst so cached
+// strategies stay canonical and rebuild identically on startup.
+func StripPassThrough(s Strategy) Strategy {
+	if !IsPassThrough(s) {
+		return s
+	}
+	args := make([]string, 0, len(s.Args))
+	strippedAuto := false
+	for i := 0; i < len(s.Args); i++ {
+		if !strippedAuto && s.Args[i] == "--auto-mode" && i+1 < len(s.Args) && s.Args[i+1] == autoModePostResp {
+			i++
+			continue
+		}
+		if !strippedAuto && s.Args[i] == "--cache-ttl" && i+1 < len(s.Args) && s.Args[i+1] == defaultCacheTTL {
+			i++
+			continue
+		}
+		if !strippedAuto && s.Args[i] == "--auto" && i+1 < len(s.Args) && s.Args[i+1] == autoTriggers {
+			strippedAuto = true
+			i++
+			continue
+		}
+		args = append(args, s.Args[i])
+	}
+	return Strategy{ID: BaseID(s.ID), Args: args, Note: strings.TrimPrefix(s.Note, "pass-through first; ")}
 }
 
 // IsPassThrough reports whether s was built by PassThroughFirst.
@@ -71,6 +119,7 @@ var strategyFlags = map[string]bool{
 	"--tlsminor": true, "-m": true,
 	"--auto": true, "-A": true,
 	"--auto-mode": true, "-L": true,
+	"--cache-ttl": true, "-u": true,
 	"--proto": true, "-K": true,
 	"--pf": true, "-V": true,
 	"--round": true, "-R": true,
@@ -133,7 +182,7 @@ func FromSpec(id string, args []string) (Strategy, error) {
 		return Strategy{}, fmt.Errorf("%s: %w", id, err)
 	}
 	prefix := []string{"--no-domain"}
-	if runtime.GOOS != "darwin" && !hasFlag(args, "--timeout", "-T") {
+	if !hasFlag(args, "--timeout", "-T") {
 		prefix = append(prefix, "--timeout", "3")
 	}
 	return Strategy{ID: id, Args: append(prefix, args...), Note: "signed ruleset candidate"}, nil

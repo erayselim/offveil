@@ -132,7 +132,6 @@ func ResolveHostsToPrefixes(hosts []string, resolve ResolveFunc) ([]netip.Prefix
 	ch := make(chan one, len(hosts))
 	var wg sync.WaitGroup
 	for _, h := range hosts {
-		h := h
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

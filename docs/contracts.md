@@ -45,6 +45,8 @@ Responses preserve the request ID and return either a result or an RPC error:
 | diagnostics | none | DiagnosticsBundle with the redacted report inline |
 | repair | none | stopped Status plus best-effort restore steps |
 | shutdown | none | stops protection and the demand-start service |
+| split_tunnel_get | none | SplitTunnelConfig (`version`, `mode`, `apps`) |
+| split_tunnel_set | `mode` (`all` \| `inclusive` \| `exclusive`), `apps` | normalized SplitTunnelConfig; applies live when selective gateway is running |
 
 Error codes are `not_running`, `already_running`, `privilege`, `tun_failed`,
 `engine_failed`, `internal` and `bad_request`. `mode` accepts only `auto`.
@@ -92,17 +94,20 @@ explains it:
 | --- | --- | --- |
 | (none) | Açık | All layers up, persistent canaries open |
 | `dns_only_fallback` | Sınırlı koruma | Filtering measured, TCP layer could not start; DNS still on |
+| `desync_fallback` | Sınırlı koruma | Local ByeDPI helper unavailable; gateway uses built-in `tls_record_fragment` and retries helper periodically |
 | `group_unreachable` | Sınırlı koruma | A persistent group opens on no path |
 | `offline` | Bağlantı yok | Neutral controls fail on the physical interface too |
 | `recovering` | Yeniden bağlanıyor | A required component is restarting (`transition=transport_recovery`) |
 | `dns_unavailable`, `component_unavailable` | Bozuldu | Broken; `last_error` is set |
 
 `network.mode` is `dns_only` (no filtering measured, no TUN), `selective` (TUN
-and helper) or `fallback`. `layers.tunnel` is `off`, `ready` (a tunnel exists
-in the gateway) or `up` (a group uses it). `groups[].path` is `desync`,
-`tunnel` or `direct` (DNS-only modes). Group IDs and labels come from the signed
-ruleset. The 1.0.4 beta `remote`/`local` modes and `remote_transport_unavailable`
-reason are still understood by the UI for mixed-version installs.
+and helper, or built-in `tls_record_fragment` fallback) or `fallback`. `layers.tcp`
+is `off`, `up`, `fallback`, `failed` or `down`. `layers.tunnel` is `off`, `ready`
+(a tunnel exists in the gateway) or `up` (a group uses it). `groups[].path` is
+`desync`, `tunnel` or `direct` (DNS-only modes). Group IDs and labels come from
+the signed ruleset. The 1.0.4 beta `remote`/`local` modes and
+`remote_transport_unavailable` reason are still understood by the UI for
+mixed-version installs.
 
 The optional `transition` field identifies automatic `network_heal` or
 `transport_recovery`. A full-stack heal can temporarily have `state=stopped`
@@ -110,8 +115,27 @@ or `starting` and `protection=false`; the UI shows reconnection while the
 operation is pending. Explicit Stop clears it and cancels the pending restart.
 
 Optional diagnostics fields include `capture`, `dns`, `desync`, `tunnel`,
-`ruleset`, `expand`, `udp`, `heal` and `network`. New fields remain optional
-for older IPC clients.
+`ruleset`, `expand`, `udp`, `heal`, `network` and `split_tunnel`. New fields
+remain optional for older IPC clients.
+
+### Split tunneling
+
+`split_tunnel_get` and `split_tunnel_set` exchange `SplitTunnelConfig`:
+
+```json
+{
+  "version": 1,
+  "mode": "exclusive",
+  "apps": [
+    {"id":"0123456789abcdef","name":"App","path":"C:\\Apps\\App\\app.exe","match_scope":"directory"}
+  ]
+}
+```
+
+- `mode` is `all` (default), `inclusive` (only listed apps) or `exclusive` (listed apps bypass to `direct`).
+- `apps` holds up to 256 entries. Each entry requires an absolute path without control characters or null bytes (`path` max 4096 bytes, `name` max 256 bytes). Unknown JSON fields and invalid values return `bad_request`.
+- Core normalizes paths, deduplicates case-insensitively on Windows and case-sensitively on macOS, derives a stable `id`, and reports `match_scope` (`directory`, `bundle` or `exact`).
+- `Status.split_tunnel` and `diagnostics.json` `split_tunnel` expose only `{"mode":"...","app_count":N}`; application names and file paths never appear in status or support exports.
 
 ### Test and support results
 
@@ -148,20 +172,31 @@ over the physical interface. If every canary opens, only the DNS layer runs. If
 any canary is reset, dropped, throttled or tampered with, the TCP layer starts.
 DNS-only sessions re-measure every five minutes and after a network change.
 
-The TCP layer captures public IPv4 only. IPv4 TCP 80/443 goes to the local
-helper, whose first group leaves connections untouched; ByeDPI applies the
-strategy only after a reset, timeout or missing ServerHello and caches the
-destination. UDP and QUIC stay direct. Exclusions (game stores, OS updates,
-banks, government sites) always go direct.
+The TCP layer captures public IPv4 only. IPv4 TCP 80/443 and canary-group TCP
+go to the local helper, whose first group leaves connections untouched; with
+`--auto-mode 1` (`post_resp`) and `--cache-ttl 300`, ByeDPI applies the strategy
+after a reset, timeout or missing ServerHello (including post-ServerHello
+resets) and caches the destination for 5 minutes so shared CDN IPs do not stay
+pinned to a fallback group. General UDP and QUIC stay direct; QUIC is dropped for
+desync-only canary groups (and `h3` ALPN stripped in DNS) so clients use TCP,
+while tunneled groups carry their own UDP and QUIC. Exclusions (game stores, OS
+updates, banks, government sites) always go direct.
 
-Canary groups are probed through the gateway every 30 s (crisis groups every
-fifth round). Two failed rounds start a strategy scan aimed at that canary; a
-candidate must open the canary without breaking the controls and is verified on
-the real helper and gateway before it is kept. If no strategy works, that group
-alone moves to the tunnel. The tunnel is prepared off the lifecycle lock: WARP
-registration over the physical interface, then endpoint preflight across
-documented hosts and UDP ports. Group paths switch at runtime through sing-box
-selectors over a loopback API with a per-process secret; the TUN is not rebuilt.
+Canary groups are probed through the gateway every 30 s across all `probe_hosts`
+and any configured `tls12_hosts` pinned to TLS 1.2 (crisis groups every fifth
+round). Two failed rounds start a direct strategy scan (without the pass-through
+wrapper, prioritizing TTL-independent `tlsrec` and signed ruleset candidates)
+aimed at that group's required hosts (including TLS 1.2) plus the first probe
+host of any other canary group currently healthy on desync. A candidate must
+open them without breaking the controls and is verified live with the
+pass-through wrapper on the real helper and gateway before it is kept. If no
+single strategy opens all healthy desync groups together, the active strategy
+stays untouched and only the failing group moves to the tunnel. The tunnel is prepared off
+the lifecycle lock: WARP registration over the physical interface, then endpoint
+preflight across documented hosts and UDP ports. Group paths switch at runtime
+through sing-box selectors (`tcp`, `udp`, and `quic`) over a loopback API with a
+per-process secret; the TUN is not rebuilt. Optional `groups[].failed_host` and
+`groups[].tls12_class` report only ruleset hostnames and failure classes.
 
 Failure classes distinguish timeout, EOF, reset, refused, certificate,
 configuration and other dial/probe failures. A handshake slower than three
@@ -172,9 +207,9 @@ seconds on an otherwise healthy line counts as throttling.
 ```json
 {
   "schema_version":3,
-  "version":8,
+  "version":9,
   "network":{"control_hosts":["www.cloudflare.com","www.microsoft.com","example.com"],"routes":[]},
-  "canaries":[{"id":"discord","label":"Discord","kind":"persistent","probe_hosts":["discord.com"],"domain_suffix":["discord.com"]}],
+  "canaries":[{"id":"discord","label":"Discord","kind":"persistent","probe_hosts":["discord.com","updates.discord.com","gateway.discord.gg"],"tls12_hosts":["updates.discord.com"],"domain_suffix":["discord.com","discord.gg"]}],
   "exclude":["steampowered.com"],
   "strategies":[{"id":"byedpi:fake-ttl4","platform":"windows","args":["--disorder","1","--fake","-1","--ttl","4"]}],
   "poison_ips":[]
@@ -197,13 +232,15 @@ remain available from immutable snapshots during startup/repair. Slow probes,
 strategy scans, tunnel preparation and component recovery run outside the
 lifecycle lock. Late sessions are closed rather than adopted.
 
-Before a gateway starts, core removes a stale `offveil` Wintun adapter. It then
-waits up to 20 s for the adapter while the gateway is alive; a gateway exit ends
-the wait at once and its log class is journaled. A network change on the same
-physical interface restarts only the helper (new source address) and
-re-measures; a different interface rebuilds the stack.
+Before a gateway starts, core removes a stale `offveil` Wintun adapter and waits
+for PnP teardown to settle. On Windows, gateway startup waits for both SOCKS and
+the adapter inside its retry loop so transient cold-start adapter errors retry
+before falling back. A network change on the same physical interface restarts
+only the helper (new source address) and re-measures; a different interface
+rebuilds the stack.
 
 Core uses kill-on-close child ownership and one Wait per process. Cleanup is
 best-effort in reverse ownership order: gateway and helper, resolver, capture,
-job. No credentials, public IPs, SSID, account data, raw provider responses or
-browsing DNS history enter support exports.
+job. No credentials, public IPs, SSID, account data, raw provider responses,
+browsing DNS history or split-tunnel application names/paths enter support
+exports.

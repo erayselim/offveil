@@ -12,12 +12,16 @@ func DefaultSafeStrategyDarwin() Strategy {
 		ID: "byedpi:darwin-safe",
 		Args: []string{
 			"--no-domain",
-			"--split", "1",
+			"--timeout", "3",
+			"--split", "2",
 			"--tlsrec", "1+s",
 			"--mod-http", "h,d",
 			"--auto", "torst",
+			"--split", "2",
+			"--tlsrec", "0+sm",
+			"--auto", "torst,ssl_err",
 			"--oob", "1+s",
 		},
-		Note: "Darwin split/tlsrec with OOB fallback; no explicit or implicit TTL manipulation",
+		Note: "Darwin split2-tlsrec primary, split2-tlsrec-mid fallback, OOB last resort; no TTL manipulation",
 	}
 }

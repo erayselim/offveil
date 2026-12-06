@@ -8,6 +8,6 @@ import (
 	"net"
 )
 
-func dialPipe(ctx context.Context) (net.Conn, error) {
+func dialPipe(_ context.Context) (net.Conn, error) {
 	return nil, fmt.Errorf("client dial is Windows or Darwin only")
 }

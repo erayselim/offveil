@@ -17,17 +17,18 @@ Core starts it as a Job Object child on `127.0.0.1:18080`.
 Copy-Item third_party\byedpi\ciadpi.exe .\ciadpi.exe
 ```
 
-Default strategy (`byedpi:windows-safe`) is the official
-`dist/windows/byedpi.bat` plus `--auto=ssl_err` fake fallback. See
-`internal/desync/strategies.go`. Core runs every strategy behind an empty first
-group (`--auto torst,ssl_err`, `internal/desync/chain.go`): an unfiltered
-connection is relayed as is, and the strategy applies only after a reset,
-timeout or missing ServerHello.
+Default strategy (`byedpi:windows-safe`) starts with TTL-independent TLS record
+splitting (`--split 2 --tlsrec 1+s --mod-http h,d`), falls back to split +
+disorder on `--auto torst`, and uses `--disorder 1 --fake -1 --ttl 4` on
+`--auto ssl_err`. See `internal/desync/strategies.go`. Core runs every strategy
+behind an empty first group (`--auto-mode 1 --cache-ttl 300 --auto torst,ssl_err`,
+`internal/desync/chain.go`): an unfiltered connection is relayed as is, and the
+strategy applies only after a reset, timeout or missing ServerHello.
 
 When a canary group stays closed, a background `Scan` tries the built-in
-candidates plus signed ruleset candidates (split / disorder / fake with TTL
-3–8 / OOB / tlsrec) with a 32-second budget, two isolated helpers and six
-seconds per trial. A candidate must open that group's canary and keep two of
+candidates plus signed ruleset candidates (tlsrec / split / disorder / fake with
+TTL 3–6 / OOB) with a 32-second budget, two isolated helpers and six seconds per
+trial. A candidate must open that group's canary and keep two of
 three neutral controls working, then pass again through the real helper and
 the gateway. Only that verified winner is stored under the network identity
 in `%ProgramData%\offveil\desync\desync-strategies.json`
@@ -44,12 +45,14 @@ Darwin: do not use `byedpi-*-aarch64.tar.gz` (Linux). Build the same tag:
 ./scripts/build-byedpi-darwin.sh
 ```
 
-`ciadpi` (no `.exe`) is ad-hoc signed after copy. Default strategy is
-`byedpi:darwin-safe` excludes `--timeout` (not compiled for Darwin), fake,
-disorder/disoob and other TTL-changing operations. It uses TCP/TLS record
-splitting and OOB. The build applies the checked-in
-`patches/byedpi-darwin-bind-interface.patch` after verifying the upstream commit.
-The Apple-only patch pins outbound sockets with `IP_BOUND_IF` / `IPV6_BOUND_IF`
-using the physical interface passed by the core in `OFFVEIL_BIND_INTERFACE`.
-The Darwin accept patch retries interrupted/aborted accepts and backs off on
-file descriptor or memory pressure instead of terminating the proxy.
+`ciadpi` (no `.exe`) is ad-hoc signed after copy. Default strategy
+`byedpi:darwin-safe` excludes fake, disorder/disoob and other TTL-changing
+operations. It uses `--timeout 3` with `split2-tlsrec` primary,
+`split2-tlsrec-mid` fallback and OOB as last resort. The build applies the
+checked-in patches under `patches/` after verifying the upstream commit:
+`byedpi-darwin-bind-interface.patch` pins outbound sockets with `IP_BOUND_IF` /
+`IPV6_BOUND_IF` using `OFFVEIL_BIND_INTERFACE`; `byedpi-darwin-accept.patch` and
+`byedpi-darwin-poll-fd.patch` raise the FD limit and harden accept/poll loops;
+`byedpi-on-fin-client-close.patch` prevents client-side closes from triggering
+`ssl_err`; `byedpi-darwin-timeout.patch` enables `--timeout` via
+`TCP_CONNECTIONTIMEOUT`, `TCP_RXT_CONNDROPTIME` and a first-response timer.

@@ -34,9 +34,9 @@ type ScanConfig struct {
 	// Required are filtered destinations (canaries) that must all open. A
 	// neutral control passing alone cannot prove that a strategy bypasses DPI.
 	Required []string
-	// PassThroughFirst runs each candidate the way it is deployed: an
-	// untouched first group, then the candidate on reset/timeout.
-	PassThroughFirst bool
+	// RequiredTLS12 are canary destinations that must additionally complete a
+	// TLS 1.2 handshake (where server certificates are plaintext on the wire).
+	RequiredTLS12 []string
 	// VerifyHosts are explicit targets or independent connectivity controls.
 	VerifyHosts []string
 	// VerifyQuorum is the required number of successes; zero requires all hosts.
@@ -45,7 +45,7 @@ type ScanConfig struct {
 	Timeout time.Duration
 	// PerStrategy caps each candidate probe (default ScanPerStrategyTimeout).
 	PerStrategy time.Duration
-	// Concurrency bounds isolated trial helpers; defaults to two (maximum four).
+	// Concurrency bounds isolated trial helpers; defaults to three (maximum four).
 	Concurrency int
 	// Candidates defaults to NativeScanCandidates().
 	Candidates []Strategy
@@ -76,7 +76,7 @@ type Tried struct {
 // ScanResult is the outcome of a limited blockcheck-style pass.
 type ScanResult struct {
 	OK       bool     `json:"ok"`
-	Strategy Strategy `json:"strategy,omitempty"`
+	Strategy Strategy `json:"strategy,omitzero"`
 	Tried    []Tried  `json:"tried,omitempty"`
 	Took     string   `json:"took,omitempty"`
 	Reason   string   `json:"reason,omitempty"`
@@ -88,7 +88,7 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 	started := time.Now()
 	out := ScanResult{}
 
-	if cfg.Host == "" && len(cfg.Required) == 0 {
+	if cfg.Host == "" && len(cfg.Required) == 0 && len(cfg.RequiredTLS12) == 0 {
 		if len(cfg.VerifyHosts) == 0 {
 			return ScanResult{Reason: "missing_targets"}
 		}
@@ -136,6 +136,15 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 		}
 	}
 	cfg.Required = required
+	var requiredTLS12 []string
+	seenTLS12 := map[string]bool{}
+	for _, host := range cfg.RequiredTLS12 {
+		if host != "" && !seenTLS12[host] {
+			requiredTLS12 = append(requiredTLS12, host)
+			seenTLS12[host] = true
+		}
+	}
+	cfg.RequiredTLS12 = requiredTLS12
 
 	type candidate struct {
 		index    int
@@ -143,6 +152,10 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 	}
 	var candidates []candidate
 	for _, strat := range cands {
+		// Test candidates directly without a pass-through group 0 so drop-DPI
+		// timeouts do not spend extra seconds on every trial; callers wrap the
+		// winning candidate with PassThroughFirst during live verification.
+		strat = StripPassThrough(strat)
 		if strat.ID == "" || len(strat.Args) == 0 {
 			continue
 		}
@@ -151,14 +164,11 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 				continue
 			}
 		}
-		if cfg.PassThroughFirst {
-			strat = PassThroughFirst(strat)
-		}
 		candidates = append(candidates, candidate{len(candidates), strat})
 	}
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
-		concurrency = 2
+		concurrency = 3
 	}
 	concurrency = min(concurrency, 4, len(candidates))
 	type completed struct {
@@ -264,23 +274,42 @@ func scanTrial(ctx context.Context, cfg ScanConfig, strat Strategy, port int, ho
 	}
 	// A slow target cannot spend the other targets' verification budget.
 	// At most four probes run per helper, each using the same trial deadline.
-	all := append(append([]string(nil), cfg.Required...), hosts...)
-	checks := make([]FailSignal, len(all))
+	type probeTask struct {
+		host     string
+		required bool
+		tls12    bool
+	}
+	tasks := make([]probeTask, 0, len(cfg.Required)+len(cfg.RequiredTLS12)+len(hosts))
+	for _, host := range cfg.Required {
+		tasks = append(tasks, probeTask{host: host, required: true})
+	}
+	for _, host := range cfg.RequiredTLS12 {
+		tasks = append(tasks, probeTask{host: host, required: true, tls12: true})
+	}
+	for _, host := range hosts {
+		tasks = append(tasks, probeTask{host: host})
+	}
+	requiredTotal := len(cfg.Required) + len(cfg.RequiredTLS12)
+	checks := make([]FailSignal, len(tasks))
 	var probes sync.WaitGroup
 	var timelySuccess, requiredSuccess atomic.Int32
 	slots := make(chan struct{}, 4)
-	for i, host := range all {
+	for i, task := range tasks {
 		probes.Go(func() {
 			select {
 			case slots <- struct{}{}:
 				defer func() { <-slots }()
 			case <-trialCtx.Done():
-				checks[i] = FailSignal{Target: host, Class: FailTimeout}
+				checks[i] = FailSignal{Target: task.host, Class: FailTimeout}
 				return
 			}
-			checks[i] = sess.ProbeTLS(host)
+			if task.tls12 {
+				checks[i] = sess.ProbeTLS12(task.host)
+			} else {
+				checks[i] = sess.ProbeTLS(task.host)
+			}
 			if checks[i].Class == FailOK && trialCtx.Err() == nil {
-				if i < len(cfg.Required) {
+				if task.required {
 					requiredSuccess.Add(1)
 				} else {
 					timelySuccess.Add(1)
@@ -293,7 +322,7 @@ func scanTrial(ctx context.Context, cfg ScanConfig, strat Strategy, port int, ho
 	detail := ""
 	passed := 0
 	for i, sig := range checks {
-		if sig.Class == FailOK && i >= len(cfg.Required) {
+		if sig.Class == FailOK && !tasks[i].required {
 			passed++
 		}
 		if sig.Class != FailOK && class == FailOK {
@@ -304,7 +333,7 @@ func scanTrial(ctx context.Context, cfg ScanConfig, strat Strategy, port int, ho
 	if quorum <= 0 {
 		quorum = len(hosts)
 	}
-	requiredOK := int(requiredSuccess.Load()) == len(cfg.Required)
+	requiredOK := int(requiredSuccess.Load()) == requiredTotal
 	if passed >= quorum && requiredOK {
 		class, detail = FailOK, ""
 	}

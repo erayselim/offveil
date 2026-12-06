@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -360,4 +361,44 @@ func (c *DoHClient) LookupAWithFallback(ctx context.Context, host string) ([]net
 	}
 	slog.Info("dns: using plain UDP (DoH unavailable)", "host", host, "via", ep, "addrs", len(out))
 	return out, nil
+}
+
+// SupportsHTTP3 checks whether host advertises HTTP/3 (h3) in its DNS HTTPS
+// or SVCB record via DoH. Errors or missing records return false.
+func (c *DoHClient) SupportsHTTP3(ctx context.Context, host string) (bool, error) {
+	msg := new(mdns.Msg)
+	msg.SetQuestion(mdns.Fqdn(host), mdns.TypeHTTPS)
+	msg.RecursionDesired = true
+
+	resp, _, err := c.Exchange(ctx, msg)
+	if err != nil {
+		return false, err
+	}
+	if resp == nil || resp.Rcode != mdns.RcodeSuccess {
+		return false, nil
+	}
+	for _, rr := range resp.Answer {
+		var values []mdns.SVCBKeyValue
+		switch r := rr.(type) {
+		case *mdns.HTTPS:
+			values = r.Value
+		case *mdns.SVCB:
+			values = r.Value
+		default:
+			continue
+		}
+		for _, kv := range values {
+			alpn, ok := kv.(*mdns.SVCBAlpn)
+			if !ok {
+				continue
+			}
+			for _, proto := range alpn.Alpn {
+				low := strings.ToLower(proto)
+				if low == "h3" || strings.HasPrefix(low, "h3-") {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }

@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 )
 
 // NetworkCheckBudget bounds the whole check, including optional targets. The
@@ -60,6 +60,7 @@ type NetworkCheck struct {
 	Addresses  int              `json:"address_count"`
 	Attempts   int              `json:"attempts"`
 	HTTPStatus int              `json:"http_status,omitempty"`
+	TLSVersion string           `json:"tls_version,omitempty"`
 	Bytes      int              `json:"sample_bytes,omitempty"`
 	ElapsedMS  int64            `json:"elapsed_ms"`
 	DNS        NetworkStage     `json:"dns"`
@@ -73,6 +74,7 @@ type NetworkAttempt struct {
 	Stage      string         `json:"stage"`
 	ErrorClass string         `json:"error_class,omitempty"`
 	HTTPStatus int            `json:"http_status,omitempty"`
+	TLSVersion string         `json:"tls_version,omitempty"`
 	Bytes      int            `json:"sample_bytes,omitempty"`
 	Stages     []NetworkStage `json:"stages"`
 }
@@ -314,7 +316,7 @@ func checkNetworkEndpoint(parent context.Context, endpoint networkEndpoint, fami
 		result.History = append(result.History, attempt)
 		result.Attempts++
 		result.Stage, result.Outcome, result.ErrorClass = attempt.Stage, attempt.Outcome, attempt.ErrorClass
-		result.HTTPStatus, result.Bytes = attempt.HTTPStatus, attempt.Bytes
+		result.HTTPStatus, result.TLSVersion, result.Bytes = attempt.HTTPStatus, attempt.TLSVersion, attempt.Bytes
 		if attempt.Outcome == "ok" || attempt.Outcome == "tcp_connected" || attempt.HTTPStatus != 0 {
 			break
 		}
@@ -372,6 +374,7 @@ func networkAttempt(ctx context.Context, endpoint networkEndpoint, family string
 		return
 	}
 	result.Stages = append(result.Stages, stage)
+	result.TLSVersion = tlsVersionLabel(conn.ConnectionState().Version)
 	// URLs, paths, query parameters, response headers and bodies are never kept.
 	// Certificates remain verified against the requested host and system roots.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.url.String(), nil)
@@ -423,8 +426,7 @@ func networkErrorClass(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "cancelled"
 	}
-	var networkErr net.Error
-	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+	if neterr.IsTimeout(err) {
 		return "timeout"
 	}
 	var certErr *tls.CertificateVerificationError
@@ -434,11 +436,14 @@ func networkErrorClass(err error) string {
 	if errors.As(err, &certErr) || errors.As(err, &unknownCA) || errors.As(err, &hostname) || errors.As(err, &invalidCert) {
 		return "certificate"
 	}
-	if errors.Is(err, syscall.ECONNRESET) {
+	if neterr.IsReset(err) {
 		return "reset"
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if neterr.IsRefused(err) {
 		return "refused"
+	}
+	if neterr.IsUnreachable(err) {
+		return "unreachable"
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return "unexpected_eof"
@@ -451,4 +456,15 @@ func networkErrorClass(err error) string {
 		return "tls_protocol"
 	}
 	return "other"
+}
+
+func tlsVersionLabel(v uint16) string {
+	switch v {
+	case tls.VersionTLS13:
+		return "tls1.3"
+	case tls.VersionTLS12:
+		return "tls1.2"
+	default:
+		return ""
+	}
 }

@@ -98,13 +98,27 @@ type BuildParams struct {
 	DNSAddress     string
 
 	// Selective is the 1.1 single-gateway policy (see selective_config.go).
-	Selective          bool
+	Selective bool
+	// DesyncFallback replaces the local ByeDPI SOCKS outbound with sing-box's
+	// built-in TLS record fragmentation over direct egress.
+	DesyncFallback     bool
 	Groups             []GroupRoute
 	GroupPaths         map[string]string
 	ExcludeSuffixes    []string
 	QuicRejectSuffixes []string
-	ClashController    string
-	ClashSecret        string
+	// QuicRejectAll drops non-excluded IPv4 QUIC so general traffic falls back
+	// to TCP/443 desync when the network filters QUIC Initial packets.
+	QuicRejectAll   bool
+	ClashController string
+	ClashSecret     string
+	// WARPPeerOverride redirects the WireGuard peer to a local loopback relay
+	// (e.g. pre-handshake UDP noise) while route exclusions keep the real IP.
+	WARPPeerOverride string
+	// SplitTunnelMode is "", "all", "inclusive", or "exclusive".
+	SplitTunnelMode string
+	// SplitRuleSetPath is the local sing-box source rule-set JSON path for
+	// active per-app split tunneling.
+	SplitRuleSetPath string
 }
 
 // BuildSingBoxConfig produces a selective SOCKS→tunnel config (no TUN).
@@ -378,6 +392,23 @@ func BuildSingBox(p BuildParams) (*SingBoxBuild, error) {
 }
 
 func prependDesyncOutbound(cfg map[string]any, p BuildParams) {
+	outbounds := cfg["outbounds"].([]any)
+	for _, o := range outbounds {
+		if m, ok := o.(map[string]any); ok && m["tag"] == "desync" {
+			return
+		}
+	}
+	if p.DesyncFallback {
+		fallback := map[string]any{
+			"type": "direct",
+			"tag":  "desync",
+		}
+		if p.EgressInterface != "" {
+			fallback["bind_interface"] = p.EgressInterface
+		}
+		cfg["outbounds"] = append([]any{fallback}, outbounds...)
+		return
+	}
 	host := p.DesyncSOCKSHost
 	port := p.DesyncSOCKSPort
 	if host == "" {
@@ -385,12 +416,6 @@ func prependDesyncOutbound(cfg map[string]any, p BuildParams) {
 	}
 	if port == 0 {
 		port = 18080
-	}
-	outbounds := cfg["outbounds"].([]any)
-	for _, o := range outbounds {
-		if m, ok := o.(map[string]any); ok && m["tag"] == "desync" {
-			return
-		}
 	}
 	cfg["outbounds"] = append([]any{
 		map[string]any{

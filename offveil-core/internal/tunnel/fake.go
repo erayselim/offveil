@@ -13,11 +13,14 @@ type FakeSession struct {
 	info   Info
 	closed atomic.Bool
 
-	mu        sync.Mutex
-	probe     func(host, path string) FailClass
-	paths     map[string]string
-	hostGroup map[string]string
-	moves     []string
+	mu             sync.Mutex
+	probe          func(host, path string) FailClass
+	probeTLS12     func(host, path string) FailClass
+	paths          map[string]string
+	hostGroup      map[string]string
+	moves          []string
+	syncSplitCalls int
+	syncSplitFn    func(shouldBypass func(string) bool) error
 }
 
 // WithHostGroups tells ProbeTLS which group path applies to a probe host.
@@ -57,6 +60,14 @@ func (f *FakeSession) WithProbe(fn func(host, path string) FailClass) *FakeSessi
 	return f
 }
 
+// WithProbeTLS12 overrides ProbeTLS12 independently from ProbeTLS.
+func (f *FakeSession) WithProbeTLS12(fn func(host, path string) FailClass) *FakeSession {
+	f.mu.Lock()
+	f.probeTLS12 = fn
+	f.mu.Unlock()
+	return f
+}
+
 func (f *FakeSession) Info() Info {
 	info := f.info
 	info.Up = info.Up && !f.closed.Load()
@@ -70,6 +81,21 @@ func (f *FakeSession) StderrClass() string    { return f.info.StderrClass }
 func (f *FakeSession) ProbeTLS(host string) FailSignal {
 	f.mu.Lock()
 	probe := f.probe
+	path := f.paths[f.hostGroup[host]]
+	f.mu.Unlock()
+	class := FailOK
+	if probe != nil {
+		class = probe(host, path)
+	}
+	return FailSignal{Target: host, Class: class, ProviderID: string(f.info.ProviderID)}
+}
+
+func (f *FakeSession) ProbeTLS12(host string) FailSignal {
+	f.mu.Lock()
+	probe := f.probeTLS12
+	if probe == nil {
+		probe = f.probe
+	}
 	path := f.paths[f.hostGroup[host]]
 	f.mu.Unlock()
 	class := FailOK
@@ -110,6 +136,36 @@ func (f *FakeSession) Moves() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.moves...)
+}
+
+// WithSyncSplit sets an optional hook invoked by SyncSplitConnections.
+func (f *FakeSession) WithSyncSplit(fn func(shouldBypass func(string) bool) error) *FakeSession {
+	f.mu.Lock()
+	f.syncSplitFn = fn
+	f.mu.Unlock()
+	return f
+}
+
+// SyncSplitConnections records a split-tunnel connection sync call.
+func (f *FakeSession) SyncSplitConnections(_ context.Context, shouldBypass func(processPath string) bool) error {
+	if f.closed.Load() {
+		return context.Canceled
+	}
+	f.mu.Lock()
+	f.syncSplitCalls++
+	fn := f.syncSplitFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(shouldBypass)
+	}
+	return nil
+}
+
+// SyncSplitCalls reports how many times SyncSplitConnections was called.
+func (f *FakeSession) SyncSplitCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.syncSplitCalls
 }
 
 func (f *FakeSession) Close() error {

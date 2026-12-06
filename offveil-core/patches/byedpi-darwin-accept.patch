@@ -10,13 +10,14 @@
 +#endif
      union sockaddr_u client;
      struct eval *rval;
-@@ -622,6 +627,19 @@
+@@ -622,6 +627,20 @@
              if (get_e() == EAGAIN ||
                      get_e() == EINPROGRESS)
                  break;
 +#if defined(__APPLE__)
 +            int error = get_e();
-+            if (error == EINTR || error == ECONNABORTED) {
++            if (error == EINTR || error == ECONNABORTED ||
++                    error == ECONNRESET || error == EPROTO) {
 +                continue;
 +            }
 +            if (error == EMFILE || error == ENFILE ||
@@ -30,3 +31,15 @@
              uniperror("accept");
              pool->brk = 1;
              return -1;
+@@ -1001,7 +1020,11 @@
+         close(srvfd);
+         return -1;
+     }
++#if defined(__APPLE__)
++    if (listen(srvfd, 128)) {
++#else
+     if (listen(srvfd, 10)) {
++#endif
+         uniperror("listen");
+         close(srvfd);
+         return -1;

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/appdir"
+	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
@@ -49,20 +50,40 @@ type HostCheck struct {
 
 // Classification is the network's filtering verdict.
 type Classification struct {
-	DPI       string      `json:"dpi"`
-	CheckedAt string      `json:"checked_at"`
-	Checks    []HostCheck `json:"checks,omitempty"`
+	DPI          string      `json:"dpi"`
+	QUICFiltered bool        `json:"quic_filtered,omitempty"`
+	CheckedAt    string      `json:"checked_at"`
+	Checks       []HostCheck `json:"checks,omitempty"`
+	QUICChecks   []HostCheck `json:"quic_checks,omitempty"`
 }
 
 // DirectProbe measures one host on the physical interface.
 type DirectProbe func(ctx context.Context, host string) tunnel.FailSignal
 
 // ClassifyFunc lets tests replace physical measurements.
-type ClassifyFunc func(ctx context.Context, probe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification
+type ClassifyFunc func(ctx context.Context, probe, quicProbe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification
 
 func newDirectProbe(egress string, resolve func(context.Context, string) (netip.Addr, error)) DirectProbe {
 	return func(ctx context.Context, host string) tunnel.FailSignal {
 		return tunnel.ProbeDirectTLS(ctx, egress, resolve, host)
+	}
+}
+
+// newDirectQUICProbe checks DNS HTTPS/SVCB for h3 support via DoH first so
+// TCP-only hosts are skipped (FailConfig) instead of causing false positives.
+func newDirectQUICProbe(egress string, doh *offdns.DoHClient, resolve func(context.Context, string) (netip.Addr, error)) DirectProbe {
+	return func(ctx context.Context, host string) tunnel.FailSignal {
+		now := time.Now().UTC()
+		if doh == nil || resolve == nil {
+			return tunnel.FailSignal{Target: host, ProviderID: "direct_quic", Class: tunnel.FailConfig, Detail: "resolver unavailable", At: now}
+		}
+		h3Ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		supportsH3, err := doh.SupportsHTTP3(h3Ctx, host)
+		cancel()
+		if err != nil || !supportsH3 {
+			return tunnel.FailSignal{Target: host, ProviderID: "direct_quic", Class: tunnel.FailConfig, Detail: "no_h3", At: time.Now().UTC()}
+		}
+		return tunnel.ProbeDirectQUIC(ctx, egress, resolve, host)
 	}
 }
 
@@ -77,6 +98,13 @@ func measure(ctx context.Context, probe DirectProbe, host, group string) HostChe
 	return HostCheck{Host: host, Group: group, Path: "direct", Class: class, MS: took.Milliseconds()}
 }
 
+func measureQUIC(ctx context.Context, probe DirectProbe, host, group string) HostCheck {
+	start := time.Now()
+	sig := probe(ctx, host)
+	took := time.Since(start)
+	return HostCheck{Host: host, Group: group, Path: "direct_quic", Class: string(sig.Class), MS: took.Milliseconds()}
+}
+
 // filtered reports a canary result that looks like censorship rather than an
 // unrelated outage. Certificate errors are included: they follow DNS or
 // transparent-proxy tampering on the physical path.
@@ -88,9 +116,10 @@ func filtered(class string) bool {
 	return true
 }
 
-// classifyNetwork probes neutral controls and the first host of each
-// persistent group in parallel on the physical interface.
-func classifyNetwork(ctx context.Context, probe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification {
+// classifyNetwork probes neutral controls and the first host of each group in
+// parallel on the physical interface, measuring both TLS and QUIC Initial
+// filtering without hardcoding any application or site.
+func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification {
 	ctx, cancel := context.WithTimeout(ctx, classifyBudget)
 	defer cancel()
 	type job struct{ host, group string }
@@ -104,14 +133,25 @@ func classifyNetwork(ctx context.Context, probe DirectProbe, controls []string, 
 		}
 	}
 	checks := make([]HostCheck, len(jobs))
+	var quicRaw []HostCheck
+	if quicProbe != nil {
+		quicRaw = make([]HostCheck, len(jobs))
+	}
 	var wg sync.WaitGroup
 	for i, j := range jobs {
 		wg.Go(func() { checks[i] = measure(ctx, probe, j.host, j.group) })
+		if quicProbe != nil {
+			wg.Go(func() { quicRaw[i] = measureQUIC(ctx, quicProbe, j.host, j.group) })
+		}
 	}
 	wg.Wait()
 	out := Classification{DPI: DPIUnknown, CheckedAt: time.Now().UTC().Format(time.RFC3339), Checks: checks}
 	controlsOK, canaries, blocked := 0, 0, 0
+	tlsOK := make(map[string]bool, len(checks))
 	for _, check := range checks {
+		if check.Class == string(tunnel.FailOK) {
+			tlsOK[check.Host] = true
+		}
 		if check.Group == "" {
 			if check.Class == string(tunnel.FailOK) {
 				controlsOK++
@@ -132,6 +172,23 @@ func classifyNetwork(ctx context.Context, probe DirectProbe, controls []string, 
 		out.DPI = DPIPresent
 	default:
 		out.DPI = DPINone
+	}
+	if quicProbe != nil {
+		for _, qc := range quicRaw {
+			if qc.Class == string(tunnel.FailConfig) {
+				continue
+			}
+			out.QUICChecks = append(out.QUICChecks, qc)
+			if out.DPI == DPIOffline || !filtered(qc.Class) {
+				continue
+			}
+			// A control host's QUIC failure counts only when its TCP/TLS check
+			// succeeded, ruling out an origin outage. A canary host's QUIC
+			// failure counts whenever the network is online.
+			if qc.Group != "" || tlsOK[qc.Host] {
+				out.QUICFiltered = true
+			}
+		}
 	}
 	return out
 }

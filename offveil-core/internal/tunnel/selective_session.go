@@ -2,7 +2,10 @@ package tunnel
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,17 +19,21 @@ type SelectiveSession interface {
 	SetGroupPath(ctx context.Context, group, path string) error
 	GroupPaths() map[string]string
 	TunnelAvailable() bool
+	// SyncSplitConnections closes open tun-in connections whose current outbound
+	// conflicts with shouldBypass.
+	SyncSplitConnections(ctx context.Context, shouldBypass func(processPath string) bool) error
 	// StderrClass explains a stalled gateway without exporting its log.
 	StderrClass() string
 }
 
 type selectiveSession struct {
-	mu     sync.Mutex
-	cfg    Config
-	gw     *session
-	paths  map[string]string
-	groups map[string]bool
-	closed bool
+	mu         sync.Mutex
+	cfg        Config
+	gw         *session
+	paths      map[string]string
+	groups     map[string]bool
+	quicGroups map[string]bool
+	closed     bool
 }
 
 func startSelective(cfg Config) (Session, error) {
@@ -51,15 +58,19 @@ func startSelective(cfg Config) (Session, error) {
 	}
 	paths := map[string]string{}
 	groups := map[string]bool{}
+	quicGroups := map[string]bool{}
 	for _, group := range cfg.Groups {
 		groups[group.ID] = true
+		if provider != ProviderDesync && (cfg.QuicRejectAll || groupHasQuicReject(group, cfg.QuicRejectSuffixes)) {
+			quicGroups[group.ID] = true
+		}
 		paths[group.ID] = PathDesync
 		if provider != ProviderDesync && cfg.GroupPaths[group.ID] == PathTunnel {
 			paths[group.ID] = PathTunnel
 		}
 	}
 	cfg.GroupPaths = paths
-	if provider != ProviderDesync {
+	if provider != ProviderDesync || isSplitTunnelActive(cfg.SplitTunnelMode) {
 		control, err := newClashControl()
 		if err != nil {
 			return nil, &StartupError{Err: err, Failures: []ProviderFailure{{ProviderID: provider, Stage: "configuration", Class: FailConfig}}}
@@ -70,7 +81,11 @@ func startSelective(cfg Config) (Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	readiness, cancel := context.WithTimeout(ctx, 20*time.Second)
+	budget := 20 * time.Second
+	if cfg.EnableTUN && runtime.GOOS == "windows" {
+		budget = tunRetryBudget
+	}
+	readiness, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	cfg.startupContext = readiness
 	gw, ok, class, err := startOne(cfg, providerAttempt{ID: provider, Reality: cfg.Reality})
@@ -87,7 +102,7 @@ func startSelective(cfg Config) (Session, error) {
 		}
 		return nil, &StartupError{Err: err, Failures: []ProviderFailure{failure}}
 	}
-	return &selectiveSession{cfg: cfg, gw: gw, paths: paths, groups: groups}, nil
+	return &selectiveSession{cfg: cfg, gw: gw, paths: paths, groups: groups, quicGroups: quicGroups}, nil
 }
 
 func (s *selectiveSession) Info() Info {
@@ -95,6 +110,10 @@ func (s *selectiveSession) Info() Info {
 	defer s.mu.Unlock()
 	info := s.gw.Info()
 	info.Mode, info.Coverage = "selective", "ipv4_web_desync"
+	if s.cfg.DesyncFallback {
+		info.Coverage = "ipv4_tls_fragment"
+		info.DesyncFallback = true
+	}
 	info.Selective = true
 	info.Up = info.Up && !s.closed
 	info.Healthy = info.Up
@@ -105,6 +124,7 @@ func (s *selectiveSession) Info() Info {
 	}
 	if s.cfg.WARPProfile != nil && info.TunnelAvailable {
 		info.WARPEndpoint = s.cfg.WARPProfile.EndpointIPv4
+		info.WARPNoise = s.cfg.WARPProfile.Noise
 	}
 	if !info.Up {
 		info.StderrClass = s.gw.stderrClass()
@@ -122,7 +142,15 @@ func (s *selectiveSession) ProbeTLS(host string) FailSignal {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.gw.probeTLSContext(ctx, host)
+	return s.gw.probeTLSVersionContext(ctx, host, 0)
+}
+
+func (s *selectiveSession) ProbeTLS12(host string) FailSignal {
+	ctx := s.cfg.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.gw.probeTLSVersionContext(ctx, host, tls.VersionTLS12)
 }
 
 func (s *selectiveSession) TunnelAvailable() bool {
@@ -155,15 +183,17 @@ func (s *selectiveSession) SetGroupPath(ctx context.Context, group, path string)
 		s.mu.Unlock()
 		return nil
 	}
-	control, remote := s.cfg.clash, s.gw.provider != ProviderDesync
+	control, remote, hasQuic := s.cfg.clash, s.gw.provider != ProviderDesync, s.quicGroups[group]
 	s.mu.Unlock()
 	if !remote || control == nil {
 		return fmt.Errorf("no tunnel in this gateway")
 	}
-	udpPath := "direct"
+	udpPath, quicPath := "direct", quicDropTag
+	prevTCP, prevUDP, prevQUIC := PathTunnel, PathTunnel, PathTunnel
 	switch path {
 	case PathTunnel:
-		udpPath = PathTunnel
+		udpPath, quicPath = PathTunnel, PathTunnel
+		prevTCP, prevUDP, prevQUIC = PathDesync, "direct", quicDropTag
 	case PathDesync:
 	default:
 		return fmt.Errorf("unknown path %q", path)
@@ -173,16 +203,64 @@ func (s *selectiveSession) SetGroupPath(ctx context.Context, group, path string)
 	}
 	if err := control.selectOutbound(ctx, selectorTag(group, "udp"), udpPath); err != nil {
 		// Keep TCP and UDP of one group on the same side.
-		previous := PathDesync
-		if path == PathDesync {
-			previous = PathTunnel
-		}
-		_ = control.selectOutbound(context.Background(), selectorTag(group, "tcp"), previous)
+		_ = control.selectOutbound(context.Background(), selectorTag(group, "tcp"), prevTCP)
 		return err
 	}
+	if hasQuic {
+		if err := control.selectOutbound(ctx, selectorTag(group, "quic"), quicPath); err != nil {
+			_ = control.selectOutbound(context.Background(), selectorTag(group, "udp"), prevUDP)
+			_ = control.selectOutbound(context.Background(), selectorTag(group, "tcp"), prevTCP)
+			return err
+		}
+	}
+	_ = prevQUIC
 	s.mu.Lock()
 	s.paths[group] = path
 	s.mu.Unlock()
+	return nil
+}
+
+func (s *selectiveSession) SyncSplitConnections(ctx context.Context, shouldBypass func(processPath string) bool) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	control := s.cfg.clash
+	s.mu.Unlock()
+	if control == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if shouldBypass == nil {
+		return control.closeAllConnections(ctx)
+	}
+	conns, err := control.listConnections(ctx)
+	if err != nil {
+		return control.closeAllConnections(ctx)
+	}
+	for _, conn := range conns {
+		if conn.Metadata.Type != "tun/tun-in" {
+			continue
+		}
+		procPath := normalizeClashProcessPath(conn.Metadata.ProcessPath)
+		wantBypass := shouldBypass(procPath)
+		currentlyDirect := len(conn.Chains) > 0 && conn.Chains[0] == "direct"
+		if currentlyDirect == wantBypass {
+			continue
+		}
+		if currentlyDirect && !wantBypass && strings.Contains(conn.Rule, "ip_is_private") {
+			continue
+		}
+		if closeErr := control.closeConnection(ctx, conn.ID); closeErr != nil {
+			if fallbackErr := control.closeAllConnections(ctx); fallbackErr != nil {
+				return closeErr
+			}
+			return nil
+		}
+	}
 	return nil
 }
 

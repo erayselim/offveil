@@ -1,12 +1,12 @@
 # Network policy
 
-`active.json` version 8 uses schema 3. It is the same file as the embedded copy
+`active.json` version 9 uses schema 3. It is the same file as the embedded copy
 in `offveil-core/internal/ruleset/bundled/`.
 
 | Section | Meaning |
 | --- | --- |
 | `network.control_hosts` | Neutral TLS checks. They tell "no internet" apart from filtering. At least two. |
-| `canaries` | Destination groups that are filtered together. `probe_hosts` are measured, `domain_suffix` follows the group's path. |
+| `canaries` | Destination groups that are filtered together. `probe_hosts` are measured, optional `tls12_hosts` are also verified with TLS 1.2, and `domain_suffix` follows the group's path. |
 | `exclude` | Suffixes that always go direct: game stores, OS updates, banks, government sites. |
 | `strategies` | Extra ByeDPI candidates. `platform` is `windows`, `darwin` or empty. |
 | `poison_ips` | Extra DNS censorship answers, on top of the built-in list. |
@@ -27,7 +27,7 @@ files and listen options are refused.
 
 ## Signed updates
 
-- `channel.json` and its embedded copy require ruleset version 8 or later.
+- `channel.json` and its embedded copy require ruleset version 9 or later.
 - Cache, local-file and remote documents must use schema 3. A valid signature on
   an older schema cannot restore an obsolete policy.
 - Remote and cached files need a valid Ed25519 signature. Failed validation keeps

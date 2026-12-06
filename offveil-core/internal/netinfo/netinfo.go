@@ -9,12 +9,61 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
 )
+
+const defaultPlainDNSServer = "1.1.1.1:53"
+
+// DNSExchanger resolves DNS queries (implemented by *dns.DoHClient).
+type DNSExchanger interface {
+	Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, string, error)
+}
+
+// Options configures network identity lookups so public IP and ASN queries
+// avoid active TUN routes and UDP/53 filtering.
+type Options struct {
+	DoH         DNSExchanger
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	Resolve     func(ctx context.Context, host string) (netip.Addr, error)
+}
+
+type ipSource struct {
+	url   string
+	parse func(body string) string
+}
+
+var defaultPublicIPSources = []ipSource{
+	{
+		url: "https://1.1.1.1/cdn-cgi/trace",
+		parse: func(body string) string {
+			sc := bufio.NewScanner(strings.NewReader(body))
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, "ip=") {
+					return strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+				}
+			}
+			return ""
+		},
+	},
+	{
+		url: "https://checkip.amazonaws.com/",
+		parse: func(body string) string {
+			return strings.TrimSpace(body)
+		},
+	},
+	{
+		url: "https://ipv4.icanhazip.com/",
+		parse: func(body string) string {
+			return strings.TrimSpace(body)
+		},
+	},
+}
 
 // Info is the current egress / ISS snapshot used for policy cache keys.
 type Info struct {
@@ -27,15 +76,25 @@ type Info struct {
 // Lookup discovers public IP + ASN and a local network fingerprint.
 // ASN uses Team Cymru DNS (no API token). Soft-fails to asn=unknown.
 func Lookup(ctx context.Context) Info {
+	return LookupWithOptions(ctx, Options{})
+}
+
+// LookupWithOptions discovers public IP + ASN using the provided physical
+// dialer and DoH resolver when available, falling back to plain UDP DNS.
+func LookupWithOptions(ctx context.Context, opts Options) Info {
+	return lookupWith(ctx, opts, defaultPublicIPSources, defaultPlainDNSServer)
+}
+
+func lookupWith(ctx context.Context, opts Options, sources []ipSource, plainServer string) Info {
 	info := Info{
 		ASN:         "unknown",
 		Fingerprint: LocalFingerprint(),
 	}
 
-	pub, err := publicIP(ctx)
+	pub, err := publicIP(ctx, opts, sources)
 	if err == nil && pub != "" {
 		info.PublicIP = pub
-		if asn, org, aerr := cymruASN(ctx, pub); aerr == nil {
+		if asn, org, aerr := cymruASN(ctx, pub, opts, plainServer); aerr == nil {
 			info.ASN = asn
 			info.ISPHint = org
 		}
@@ -97,42 +156,37 @@ func discoverLocalIPsWith(dial func(string, string, time.Duration) (net.Conn, er
 	return out
 }
 
-func publicIP(ctx context.Context) (string, error) {
-	// Multiple bootstrap sources: CF trace often fails on the same paths that
-	// block DoH (diag: asn=unknown + plain_fallbacks=100%). First success wins.
-	type src struct {
-		url   string
-		parse func(body string) string
+func publicIP(ctx context.Context, opts Options, sources []ipSource) (string, error) {
+	dial := opts.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 2 * time.Second}).DialContext
 	}
-	sources := []src{
-		{
-			url: "https://1.1.1.1/cdn-cgi/trace",
-			parse: func(body string) string {
-				sc := bufio.NewScanner(strings.NewReader(body))
-				for sc.Scan() {
-					line := sc.Text()
-					if strings.HasPrefix(line, "ip=") {
-						return strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if opts.Resolve != nil {
+				if host, port, err := net.SplitHostPort(address); err == nil {
+					if _, parseErr := netip.ParseAddr(host); parseErr != nil {
+						addr, err := opts.Resolve(ctx, host)
+						if err != nil {
+							return nil, err
+						}
+						if addr.IsValid() && !addr.IsUnspecified() {
+							address = net.JoinHostPort(addr.String(), port)
+						}
 					}
 				}
-				return ""
-			},
+			}
+			return dial(ctx, network, address)
 		},
-		{
-			url: "https://checkip.amazonaws.com/",
-			parse: func(body string) string {
-				return strings.TrimSpace(body)
-			},
-		},
-		{
-			url: "https://ipv4.icanhazip.com/",
-			parse: func(body string) string {
-				return strings.TrimSpace(body)
-			},
-		},
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Second,
+		MaxIdleConns:          2,
 	}
+	defer transport.CloseIdleConnections()
 
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: transport}
 	var lastErr error
 	for _, s := range sources {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
@@ -168,7 +222,7 @@ func publicIP(ctx context.Context) (string, error) {
 }
 
 // cymruASN queries DNS: <rev>.origin.asn.cymru.com TXT → "ASN | prefix | CC | registry | date"
-func cymruASN(ctx context.Context, ipStr string) (asn, org string, err error) {
+func cymruASN(ctx context.Context, ipStr string, opts Options, plainServer string) (asn, org string, err error) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return "", "", fmt.Errorf("bad ip")
@@ -179,75 +233,82 @@ func cymruASN(ctx context.Context, ipStr string) (asn, org string, err error) {
 	}
 	name := fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com.", ip4[3], ip4[2], ip4[1], ip4[0])
 
-	type result struct {
-		asn, org string
-		err      error
+	line, err := queryTXT(ctx, name, opts, plainServer)
+	if err != nil {
+		return "", "", err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		c := new(dns.Client)
-		c.Timeout = 2 * time.Second
-		m := new(dns.Msg)
-		m.SetQuestion(name, dns.TypeTXT)
-		m.RecursionDesired = true
-		in, _, qerr := c.Exchange(m, "1.1.1.1:53")
-		if qerr != nil {
-			ch <- result{err: qerr}
-			return
-		}
-		if in == nil || len(in.Answer) == 0 {
-			ch <- result{err: fmt.Errorf("empty cymru answer")}
-			return
-		}
-		txt, ok := in.Answer[0].(*dns.TXT)
-		if !ok || len(txt.Txt) == 0 {
-			ch <- result{err: fmt.Errorf("bad txt")}
-			return
-		}
-		// "15169 | 8.8.8.0/24 | US | arin |"
-		fields := strings.Split(txt.Txt[0], "|")
-		a := strings.TrimSpace(fields[0])
-		a = strings.TrimPrefix(strings.ToUpper(a), "AS")
-		o := ""
-		if len(fields) > 2 {
-			o = strings.TrimSpace(fields[2]) // country as weak isp hint; AS name via separate query optional
-		}
-		// Optional AS name: AS15169.asn.cymru.com
-		orgName := lookupASName(c, a)
-		if orgName != "" {
-			o = orgName
-		}
-		ch <- result{asn: a, org: o}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return "", "", ctx.Err()
-	case r := <-ch:
-		return r.asn, r.org, r.err
+	// "15169 | 8.8.8.0/24 | US | arin |"
+	fields := strings.Split(line, "|")
+	a := strings.TrimSpace(fields[0])
+	a = strings.TrimPrefix(strings.ToUpper(a), "AS")
+	o := ""
+	if len(fields) > 2 {
+		o = strings.TrimSpace(fields[2])
 	}
+	if orgName := lookupASName(ctx, a, opts, plainServer); orgName != "" {
+		o = orgName
+	}
+	return a, o, nil
 }
 
-func lookupASName(c *dns.Client, asn string) string {
+func lookupASName(ctx context.Context, asn string, opts Options, plainServer string) string {
 	if asn == "" || asn == "unknown" {
 		return ""
 	}
-	m := new(dns.Msg)
-	m.SetQuestion(fmt.Sprintf("AS%s.asn.cymru.com.", asn), dns.TypeTXT)
-	in, _, err := c.Exchange(m, "1.1.1.1:53")
-	if err != nil || in == nil || len(in.Answer) == 0 {
-		return ""
-	}
-	txt, ok := in.Answer[0].(*dns.TXT)
-	if !ok || len(txt.Txt) == 0 {
+	line, err := queryTXT(ctx, fmt.Sprintf("AS%s.asn.cymru.com.", asn), opts, plainServer)
+	if err != nil || line == "" {
 		return ""
 	}
 	// "15169 | US | arin | 2000-03-30 | GOOGLE - Google LLC, US"
-	parts := strings.Split(txt.Txt[0], "|")
+	parts := strings.Split(line, "|")
 	if len(parts) < 5 {
-		return strings.TrimSpace(txt.Txt[0])
+		return strings.TrimSpace(line)
 	}
 	return strings.TrimSpace(parts[4])
+}
+
+func queryTXT(ctx context.Context, name string, opts Options, plainServer string) (string, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(name, dns.TypeTXT)
+	m.RecursionDesired = true
+
+	if opts.DoH != nil {
+		resp, _, err := opts.DoH.Exchange(ctx, m)
+		if err == nil && resp != nil && resp.Rcode == dns.RcodeSuccess {
+			if txt, ok := firstTXT(resp.Answer); ok {
+				return txt, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+
+	if plainServer == "" {
+		plainServer = defaultPlainDNSServer
+	}
+	c := &dns.Client{Timeout: 2 * time.Second}
+	in, _, err := c.ExchangeContext(ctx, m, plainServer)
+	if err != nil {
+		return "", err
+	}
+	if in == nil || len(in.Answer) == 0 {
+		return "", fmt.Errorf("empty cymru answer")
+	}
+	txt, ok := firstTXT(in.Answer)
+	if !ok {
+		return "", fmt.Errorf("bad txt")
+	}
+	return txt, nil
+}
+
+func firstTXT(answers []dns.RR) (string, bool) {
+	for _, rr := range answers {
+		if txt, ok := rr.(*dns.TXT); ok && len(txt.Txt) > 0 {
+			return strings.Join(txt.Txt, ""), true
+		}
+	}
+	return "", false
 }
 
 // NormalizeASN strips optional "AS" prefix for cache keys.

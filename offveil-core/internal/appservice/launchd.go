@@ -19,9 +19,66 @@ const SudoersPath = "/etc/sudoers.d/offveil"
 // NeedsInstallPrefix matches the UI bootstrap error so Phase 6 can reuse it.
 const NeedsInstallPrefix = "needs_install:"
 
+// DarwinNumberOfFiles is applied to both SoftResourceLimits and
+// HardResourceLimits in the LaunchDaemon plist so offveil-core and child
+// sidecars do not inherit launchd's default 256 soft FD limit.
+const DarwinNumberOfFiles = 16384
+
 // CanonicalBinary is the LaunchDaemon Program after setup.
 func CanonicalBinary() string {
 	return filepath.Join(appdir.Root(), "offveil-core")
+}
+
+// DarwinLaunchdPlistTemplate returns the launchd plist template for
+// kardianos/service with SoftResourceLimits and HardResourceLimits set.
+// It follows kardianos/service v1.3 template syntax (bare keys, no leading dot).
+func DarwinLaunchdPlistTemplate() string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Disabled</key>
+	<false/>
+	{{if EnvVars}}<key>EnvironmentVariables</key>
+	<dict>
+{{range EnvVars}}{{.}}
+{{end}}	</dict>
+	{{end}}<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>%d</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<{{KeepAlive}}/>
+	<key>Label</key>
+	<string>{{Name | html}}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{Path | html}}</string>
+{{range Arguments}}		<string>{{. | html}}</string>
+{{end}}	</array>
+	{{if ChRoot}}<key>RootDirectory</key>
+	<string>{{ChRoot | html}}</string>
+	{{end}}<key>RunAtLoad</key>
+	<{{RunAtLoad}}/>
+	<key>SessionCreate</key>
+	<{{SessionCreate}}/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>%d</integer>
+	</dict>
+	{{if StandardErrorPath}}<key>StandardErrorPath</key>
+	<string>{{StandardErrorPath | html}}</string>
+	{{end}}{{if StandardOutPath}}<key>StandardOutPath</key>
+	<string>{{StandardOutPath | html}}</string>
+	{{end}}{{if UserName}}<key>UserName</key>
+	<string>{{UserName | html}}</string>
+	{{end}}{{if WorkingDirectory}}<key>WorkingDirectory</key>
+	<string>{{WorkingDirectory | html}}</string>
+	{{end}}</dict>
+</plist>
+`, DarwinNumberOfFiles, DarwinNumberOfFiles)
 }
 
 // DarwinLaunchdOptions is the demand-start set. File is not *_darwin.go so
@@ -33,6 +90,7 @@ func DarwinLaunchdOptions() service.KeyValue {
 		"UserService":   false,
 		"SessionCreate": false,
 		"LogDirectory":  filepath.Join(appdir.Root(), "logs"),
+		"LaunchdConfig": DarwinLaunchdPlistTemplate(),
 	}
 }
 

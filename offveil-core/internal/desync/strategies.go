@@ -1,15 +1,20 @@
 package desync
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
+
+// DefaultMaxConn bounds concurrent ciadpi sessions above the upstream 512
+// default while staying well within raised file descriptor limits.
+const DefaultMaxConn = 1024
 
 // DefaultSafeStrategy is the Windows-safe ByeDPI argument set.
 //
-// Sources:
-//   - Official dist/windows/byedpi.bat:
-//     --split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s
-//   - Upstream README Windows notes:
-//     split+disorder preferred; fake via --disorder 1 --fake -1
-//   - --auto cascades: torst (timeout/RST) → tlsrec; ssl_err → fake+ttl
+// Group order:
+//   - Primary: TTL-independent TLS record header + SNI record split + HTTP header mix
+//   - On torst (timeout/RST): split + disorder + HTTP header mix
+//   - On ssl_err: fake + disorder with TTL 4 (fits regional CDN hop distances)
 //
 // --no-domain: ByeDPI must not use the system resolver (DoH owns DNS).
 // Clients CONNECT with IP; TLS SNI carries the name.
@@ -22,20 +27,22 @@ func DefaultSafeStrategy() Strategy {
 		Args: []string{
 			"--no-domain",
 			"--timeout", "3",
-			// Primary: Windows-safe split + disorder + HTTP header mix.
+			// Primary: TTL-independent TLS record split + HTTP header mix.
+			"--split", "2",
+			"--tlsrec", "1+s",
+			"--mod-http", "h,d",
+			// On timeout / RST → split + disorder + HTTP header mix.
+			"--auto", "torst",
 			"--split", "1",
 			"--disorder", "3+s",
 			"--mod-http", "h,d",
-			// On timeout / RST after first request → TLS record split in SNI.
-			"--auto", "torst",
-			"--tlsrec", "1+s",
-			// On ssl_err → Windows fake+disorder (README).
+			// On ssl_err → fake + disorder with short TTL.
 			"--auto", "ssl_err",
 			"--disorder", "1",
 			"--fake", "-1",
-			"--ttl", "8",
+			"--ttl", "4",
 		},
-		Note: "Official Windows bat + README fake fallback via --auto; UDP ASSOCIATE on (voice)",
+		Note: "TLS record split primary, split+disorder on torst, fake TTL 4 on ssl_err; UDP ASSOCIATE on",
 	}
 }
 
@@ -44,18 +51,18 @@ func DefaultSafeStrategy() Strategy {
 func SafeStrategySet() []Strategy {
 	return []Strategy{
 		{
-			ID:   "byedpi:split-disorder",
-			Args: []string{"--split", "1", "--disorder", "3+s", "--mod-http", "h,d"},
-			Note: "Primary Windows path (byedpi.bat)",
+			ID:   "byedpi:split2-tlsrec",
+			Args: []string{"--split", "2", "--tlsrec", "1+s", "--mod-http", "h,d"},
+			Note: "Primary TTL-independent TLS record split",
 		},
 		{
-			ID:   "byedpi:tlsrec-on-torst",
-			Args: []string{"--auto", "torst", "--tlsrec", "1+s"},
-			Note: "Fallback when timeout/RST after ClientHello",
+			ID:   "byedpi:split-disorder",
+			Args: []string{"--auto", "torst", "--split", "1", "--disorder", "3+s", "--mod-http", "h,d"},
+			Note: "Fallback on timeout/RST after ClientHello or ServerHello",
 		},
 		{
 			ID:   "byedpi:fake-on-ssl-err",
-			Args: []string{"--auto", "ssl_err", "--disorder", "1", "--fake", "-1", "--ttl", "8"},
+			Args: []string{"--auto", "ssl_err", "--disorder", "1", "--fake", "-1", "--ttl", "4"},
 			Note: "Fallback when ServerHello missing / bad session_id",
 		},
 	}
@@ -73,6 +80,9 @@ func BuildArgsBind(listenIP string, listenPort int, s Strategy, connIP string) [
 		"--ip", listenIP,
 		"--port", strconv.Itoa(listenPort),
 	}
+	if !hasMaxConnArg(s.Args) {
+		args = append(args, "--max-conn", strconv.Itoa(DefaultMaxConn))
+	}
 	if connIP != "" {
 		args = append(args, "--conn-ip", connIP)
 	}
@@ -83,6 +93,15 @@ func BuildArgsBind(listenIP string, listenPort int, s Strategy, connIP string) [
 		args = append(args, a)
 	}
 	return args
+}
+
+func hasMaxConnArg(args []string) bool {
+	for _, a := range args {
+		if a == "--max-conn" || a == "-c" || strings.HasPrefix(a, "--max-conn=") {
+			return true
+		}
+	}
+	return false
 }
 
 // UDPEnabled reports whether argv keeps SOCKS5 UDP ASSOCIATE.

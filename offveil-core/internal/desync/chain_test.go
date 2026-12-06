@@ -13,12 +13,25 @@ import (
 func TestPassThroughFirstKeepsGlobalsAndAddsEmptyGroup(t *testing.T) {
 	s := Strategy{ID: "x", Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}}
 	got := PassThroughFirst(s)
-	want := []string{"--no-domain", "--timeout", "3", "--auto", "torst,ssl_err", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}
+	want := []string{"--no-domain", "--timeout", "3", "--auto-mode", "1", "--cache-ttl", "300", "--auto", "torst,ssl_err", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}
 	if !reflect.DeepEqual(got.Args, want) || got.ID != "x+pass" || !IsPassThrough(got) || BaseID(got.ID) != "x" {
 		t.Fatalf("chain: %+v", got)
 	}
 	if again := PassThroughFirst(got); !reflect.DeepEqual(again, got) {
 		t.Fatalf("not idempotent: %+v", again)
+	}
+	stripped := StripPassThrough(got)
+	if !reflect.DeepEqual(stripped.Args, s.Args) || stripped.ID != s.ID || IsPassThrough(stripped) {
+		t.Fatalf("strip did not restore original: %+v", stripped)
+	}
+	customTTL := Strategy{ID: "ttl", Args: []string{"--no-domain", "--cache-ttl", "600", "--split", "2", "--tlsrec", "1+s"}}
+	gotCustom := PassThroughFirst(customTTL)
+	wantCustom := []string{"--no-domain", "--cache-ttl", "600", "--auto-mode", "1", "--auto", "torst,ssl_err", "--split", "2", "--tlsrec", "1+s"}
+	if !reflect.DeepEqual(gotCustom.Args, wantCustom) {
+		t.Fatalf("custom cache-ttl altered: %+v", gotCustom)
+	}
+	if !reflect.DeepEqual(StripPassThrough(gotCustom).Args, customTTL.Args) {
+		t.Fatalf("strip dropped explicit cache-ttl: %+v", StripPassThrough(gotCustom))
 	}
 	if only := PassThroughFirst(Strategy{ID: "g", Args: []string{"--no-domain"}}); only.ID != "g" {
 		t.Fatalf("strategy without groups must stay as is: %+v", only)
@@ -38,10 +51,14 @@ func TestValidateStrategyArgsRejectsUnsafeFlags(t *testing.T) {
 	for _, args := range [][]string{
 		{"--disorder", "1", "--fake", "-1", "--ttl", "4", "--fake-tls-mod", "rand"},
 		{"--split=1+s", "--oob", "3+s"}, {"--auto", "torst,ssl_err", "--tlsrec", "0+sm"},
+		{"--cache-ttl", "300", "--split", "2", "--tlsrec", "1+s"},
 	} {
 		if err := ValidateStrategyArgs(args, "windows"); err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
+	}
+	if err := ValidateStrategyArgs([]string{"--timeout", "3", "--split", "2", "--tlsrec", "1+s"}, "darwin"); err != nil {
+		t.Fatalf("darwin rejected --timeout strategy: %v", err)
 	}
 	if err := ValidateStrategyArgs([]string{"--fake", "-1", "--ttl", "4"}, "darwin"); err == nil {
 		t.Fatal("TTL strategy accepted on darwin")
@@ -58,8 +75,8 @@ func TestBundledRulesetCandidatesAreValid(t *testing.T) {
 		if s.Args[0] != "--no-domain" {
 			t.Fatalf("%s lacks --no-domain", s.ID)
 		}
-		if runtime.GOOS != "darwin" && !hasFlag(s.Args, "--timeout") {
-			t.Fatalf("%s lacks timeout", s.ID)
+		if !hasFlag(s.Args, "--timeout") {
+			t.Fatalf("%s lacks timeout on %s", s.ID, runtime.GOOS)
 		}
 	}
 	merged := MergeCandidates(NativeScanCandidates(), got, NativeScanCandidates())

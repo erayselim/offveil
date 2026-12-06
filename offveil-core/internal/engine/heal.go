@@ -7,15 +7,16 @@ import (
 
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
-	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/netwatch"
 	"github.com/erayselim/offveil/offveil-core/internal/power"
 	"github.com/erayselim/offveil/offveil-core/internal/probe"
+	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
 const (
-	healMinInterval = 8 * time.Second
-	healSettleDelay = 1500 * time.Millisecond
+	healMinInterval         = 8 * time.Second
+	healSettleDelay         = 1500 * time.Millisecond
+	powerResumeProbeTimeout = 4 * time.Second
 )
 
 // HealInfo is reliability diagnostics (status.heal; UI may ignore).
@@ -88,7 +89,7 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 		e.mu.Unlock()
 		return
 	}
-	if reason == "network_change" || reason == "power_resume" {
+	if reason == "network_change" {
 		e.resetDNSCacheLocked()
 	}
 	delay := healSettleDelay
@@ -116,10 +117,7 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 		e.mu.Unlock()
 		return
 	}
-	netFn := e.lookupNet
-	if netFn == nil {
-		netFn = netinfo.Lookup
-	}
+	netFn := e.networkLookupLocked(true)
 	e.mu.Unlock()
 
 	nctx, ncancel := context.WithTimeout(ctx, 5*time.Second)
@@ -135,12 +133,29 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 		e.policy.ObserveNetwork(ni)
 	}
 	// Revalidate after settling: a reverted change or a relay ASN update must
-	// not tear down a working physical binding.
-	need := reason == "power_resume" || e.physicalNetworkChangedLocked(ni.Fingerprint)
-	if !need {
+	// not tear down a working physical binding. On power_resume, also skip dark
+	// wake notifications when network identity, egress binding, components, and
+	// a quick control probe are all healthy.
+	changed := e.physicalNetworkChangedLocked(ni.Fingerprint)
+	if reason != "power_resume" && !changed {
 		e.mu.Unlock()
 		slog.Info("engine: self-heal skipped (network identity unchanged)", "reason", reason)
 		return
+	}
+	if reason == "power_resume" && !changed {
+		e.mu.Unlock()
+		if e.powerResumeHealthy(ctx, generation, session, ni.Fingerprint) {
+			slog.Info("engine: self-heal skipped (power resume healthy)", "reason", reason)
+			return
+		}
+		e.mu.Lock()
+		if generation != e.lifecycleGeneration || !e.currentSessionLocked(session) {
+			e.mu.Unlock()
+			return
+		}
+	}
+	if reason == "power_resume" {
+		e.resetDNSCacheLocked()
 	}
 	slog.Info("engine: self-heal begin", "reason", reason, "asn", ni.ASN, "fp", ni.Fingerprint)
 	if e.softRebindLocked(reason, ni.Fingerprint) {
@@ -186,6 +201,113 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 	}
 }
 
+func (e *Engine) requiredComponentsUpLocked() bool {
+	if e.dns == nil {
+		return false
+	}
+	di := e.dns.Info()
+	e.dnsInfo = &di
+	if !di.StubUp {
+		return false
+	}
+	if e.layer == layerSelective {
+		if e.tun == nil {
+			return false
+		}
+		ti := e.tun.Info()
+		e.tunnelInfo = &ti
+		if !ti.Up {
+			return false
+		}
+		if !e.desyncFallback {
+			if e.des == nil {
+				return false
+			}
+			dsi := e.des.Info()
+			e.desyncInfo = &dsi
+			if !dsi.Up {
+				return false
+			}
+		}
+	}
+	failed, _, _, _ := e.failedComponentLocked()
+	return failed == ""
+}
+
+// powerResumeHealthy returns true when a wake notification can be ignored:
+// physical fingerprint and egress interface/IPv4 are unchanged, every required
+// component is running, and a bounded control probe reaches quorum.
+func (e *Engine) powerResumeHealthy(ctx context.Context, generation, session uint64, fingerprint string) bool {
+	e.mu.Lock()
+	if generation != e.lifecycleGeneration || !e.currentSessionLocked(session) {
+		e.mu.Unlock()
+		return false
+	}
+	if !knownFingerprint(e.networkFingerprint) || e.networkFingerprint != fingerprint {
+		e.mu.Unlock()
+		return false
+	}
+	if !e.requiredComponentsUpLocked() {
+		e.mu.Unlock()
+		return false
+	}
+	if e.takeSnapshot == nil || e.captureInfo == nil || e.captureInfo.Egress == nil ||
+		e.captureInfo.Egress.Name == "" || e.captureInfo.Egress.IPv4 == "" {
+		e.mu.Unlock()
+		return false
+	}
+	prevEgress := *e.captureInfo.Egress
+	takeSnapshot := e.takeSnapshot
+	controls := e.controlHostsLocked()
+	layer := e.layer
+	tunSession := e.tun
+	directProbe := e.directProbe
+	e.mu.Unlock()
+
+	if len(controls) < 2 {
+		return false
+	}
+	snap, err := takeSnapshot()
+	if err != nil || snap == nil || snap.Egress == nil ||
+		snap.Egress.Name != prevEgress.Name || snap.Egress.IPv4 != prevEgress.IPv4 {
+		return false
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, powerResumeProbeTimeout)
+	defer cancel()
+
+	var results map[string]tunnel.FailSignal
+	if layer == layerSelective {
+		if tunSession == nil {
+			return false
+		}
+		done := make(chan map[string]tunnel.FailSignal, 1)
+		go func() {
+			done <- probeHosts(tunSession.ProbeTLS, controls)
+		}()
+		select {
+		case results = <-done:
+		case <-pctx.Done():
+			return false
+		}
+	} else {
+		if directProbe == nil {
+			return false
+		}
+		results = probeHosts(func(host string) tunnel.FailSignal { return directProbe(pctx, host) }, controls)
+	}
+	if !quorum(results, controls) {
+		return false
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if generation != e.lifecycleGeneration || !e.currentSessionLocked(session) {
+		return false
+	}
+	return e.requiredComponentsUpLocked()
+}
+
 // softRebindLocked keeps the TUN across a network change when the physical
 // interface is the same: only the helper's source address and the
 // measurements are refreshed. It reports false when a full rebuild is needed.
@@ -195,6 +317,7 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 			FingerprintBefore: e.networkFingerprint, FingerprintAfter: fingerprint})
 		e.networkFingerprint = fingerprint
 		e.reclassify, e.lastPathCheck = true, time.Time{}
+		e.resetRecoveryLocked()
 		for _, g := range e.groups {
 			g.Failures, g.Unreachable = 0, false
 		}
@@ -208,8 +331,16 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 		rebind("measure")
 		return true
 	}
-	if e.takeSnapshot == nil || e.captureInfo == nil || e.captureInfo.Egress == nil || e.desyncConfig == nil || e.des == nil {
+	if e.takeSnapshot == nil || e.captureInfo == nil || e.captureInfo.Egress == nil || e.tun == nil {
 		return false
+	}
+	if !e.tun.Info().Up {
+		return false
+	}
+	if !e.desyncFallback {
+		if e.desyncConfig == nil || e.des == nil || e.startDesync == nil || !e.des.Info().Up {
+			return false
+		}
 	}
 	snap, err := e.takeSnapshot()
 	if err != nil || snap == nil || snap.Egress == nil || snap.Egress.Name != e.captureInfo.Egress.Name {
@@ -217,14 +348,25 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 	}
 	egress := *snap.Egress
 	if egress.IPv4 != e.captureInfo.Egress.IPv4 {
-		next := *e.desyncConfig
-		next.ConnIP = egress.IPv4
-		_ = e.des.Close()
-		des, err := e.startDesync(next)
-		if err != nil || des == nil {
-			e.des, e.desyncConfig = nil, &next
-			e.recordFailureLocked(diag.Failure{Component: "desync", Event: "rebind_failed"})
+		if e.desyncFallback {
+			if e.desyncConfig != nil {
+				next := *e.desyncConfig
+				next.ConnIP = egress.IPv4
+				e.desyncConfig = &next
+			}
 		} else {
+			next := *e.desyncConfig
+			next.ConnIP = egress.IPv4
+			_ = e.des.Close()
+			des, err := e.startDesync(next)
+			if err != nil || des == nil || !des.Info().Up {
+				if des != nil {
+					_ = des.Close()
+				}
+				e.des, e.desyncInfo, e.desyncConfig = nil, nil, &next
+				e.recordFailureLocked(diag.Failure{Component: "desync", Event: "rebind_failed"})
+				return false
+			}
 			info := des.Info()
 			e.des, e.desyncConfig, e.desyncInfo = des, &next, &info
 		}
@@ -294,6 +436,11 @@ func (e *Engine) diagnosticsInputLocked() diag.Input {
 			if fp := e.policy.Fingerprint(); fp != "" {
 				in.Network.Fingerprint = fp
 			}
+		}
+		splitSummary := e.splitTunnelSummaryLocked()
+		in.SplitTunnel = &diag.SplitTunnelSummary{
+			Mode:     string(splitSummary.Mode),
+			AppCount: splitSummary.AppCount,
 		}
 		return in
 	}
@@ -391,6 +538,12 @@ func (e *Engine) buildDiagInputLocked() diag.Input {
 			"last_at":     h.LastAt,
 			"count":       h.Count,
 			"watching":    h.Watching,
+		}
+	}
+	if st.SplitTunnel != nil {
+		in.SplitTunnel = &diag.SplitTunnelSummary{
+			Mode:     st.SplitTunnel.Mode,
+			AppCount: st.SplitTunnel.AppCount,
 		}
 	}
 	return in

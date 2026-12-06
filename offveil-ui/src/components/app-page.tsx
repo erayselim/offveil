@@ -35,15 +35,19 @@ export function ChoiceSeg({
   options,
   onChange,
   labelledBy,
+  disabled = false,
+  className,
 }: {
   value: string;
   options: { value: string; label: string }[];
   onChange: (value: string) => void;
   labelledBy: string;
+  disabled?: boolean;
+  className?: string;
 }) {
   return (
     <div
-      className="choice-seg"
+      className={className ? `choice-seg ${className}` : "choice-seg"}
       role="radiogroup"
       aria-labelledby={labelledBy}
       style={{
@@ -56,6 +60,7 @@ export function ChoiceSeg({
           type="button"
           role="radio"
           aria-checked={value === opt.value}
+          disabled={disabled}
           onClick={() => onChange(opt.value)}
         >
           {opt.label}

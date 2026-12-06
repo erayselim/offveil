@@ -23,7 +23,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.10"
+          go-version: "1.26.11"
           cache-dependency-path: |
             offveil-core/go.sum
             offveil-core/tests/tunudp/go.sum
@@ -37,7 +37,7 @@ jobs:
         working-directory: offveil-core
         env:
           CGO_ENABLED: "1"
-        run: go test -race ./internal/engine ./internal/dns ./internal/capture ./internal/proc ./internal/power ./internal/ipc ./internal/desync ./internal/tunnel ./internal/support ./internal/appservice
+        run: go test -race ./internal/engine ./internal/dns ./internal/capture ./internal/proc ./internal/power ./internal/ipc ./internal/desync ./internal/tunnel ./internal/support ./internal/appservice ./internal/splittunnel
       - name: Build darwin/arm64
         working-directory: offveil-core
         env:
@@ -176,7 +176,7 @@ jobs:
         run: |
           npm ci
           npm run typecheck
-          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs
+          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs ../scripts/split-tunnel.test.cjs
       - name: Stage real Darwin sidecars
         run: bash ./scripts/stage-bundle-darwin.sh
       - name: Cargo test (unix socket, launchd, LaunchAgent)

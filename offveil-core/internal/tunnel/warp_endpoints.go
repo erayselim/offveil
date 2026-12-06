@@ -20,16 +20,50 @@ var (
 )
 
 const (
-	warpPreflightBudget = 40 * time.Second
-	warpPreflightPort   = 18130
-	warpEndpointFile    = "warp-endpoint.json"
+	warpPlainPreflightBudget = 22 * time.Second
+	warpNoisePreflightBudget = 22 * time.Second
+	warpPreflightPort        = 18130
+	warpNoisePortOffset      = 64
+	warpEndpointFile         = "warp-endpoint.json"
 )
 
 // EndpointTrial is one WARP ingress attempt. Only Cloudflare addresses appear.
 type EndpointTrial struct {
 	Endpoint string    `json:"endpoint"`
+	Noise    bool      `json:"noise,omitempty"`
 	Class    FailClass `json:"class"`
 	Stage    string    `json:"stage,omitempty"`
+}
+
+type savedWARPEndpoint struct {
+	Endpoint string `json:"endpoint"`
+	Noise    bool   `json:"noise,omitempty"`
+}
+
+// warpTrialFunc runs one preflight candidate attempt (overridable in tests).
+var warpTrialFunc = runWARPTrial
+
+func runWARPTrial(ctx context.Context, cfg Config, pinned WARPProfile, port int) (bool, EndpointTrial) {
+	trialCfg := cfg
+	trialCfg.Selective, trialCfg.NetworkMode, trialCfg.providerOnly = false, true, true
+	trialCfg.EnableTUN, trialCfg.WARPProfile, trialCfg.NetworkRoutes = false, &pinned, nil
+	trialCfg.ListenPort, trialCfg.ProbeTimeout = port, 5*time.Second
+	attempt, stop := context.WithTimeout(ctx, 10*time.Second)
+	trialCfg.Context, trialCfg.startupContext = attempt, attempt
+	s, ok, class, err := startOne(trialCfg, providerAttempt{ID: ProviderWARP})
+	stop()
+	trial := EndpointTrial{Endpoint: pinned.EndpointIPv4, Noise: pinned.Noise, Class: class}
+	if s != nil {
+		_ = s.Close()
+	}
+	if ok {
+		trial.Class = FailOK
+		return true, trial
+	}
+	if f := providerFailure(s, ProviderWARP, class, err); f.Stage != "" {
+		trial.Stage = f.Stage
+	}
+	return false, trial
 }
 
 // WARPEndpointCandidates puts the remembered endpoint first, then the profile's
@@ -76,6 +110,8 @@ func PrepareWARP(ctx context.Context, cfg Config) (*WARPProfile, error) {
 
 // PreflightWARP tries endpoints through private TUN-free SOCKS listeners and
 // returns a profile pinned to the first one that passes the control quorum.
+// When plain WireGuard UDP fails across all endpoints, it retries with the
+// local pre-handshake UDP noise relay.
 func PreflightWARP(ctx context.Context, cfg Config, profile *WARPProfile, scope string) (*WARPProfile, []EndpointTrial, error) {
 	if profile == nil {
 		return nil, nil, fmt.Errorf("warp profile required")
@@ -88,8 +124,43 @@ func PreflightWARP(ctx context.Context, cfg Config, profile *WARPProfile, scope 
 		return nil, nil, err
 	}
 	cfg.DataDir = dataDir
-	candidates := WARPEndpointCandidates(profile, rememberedEndpoint(dataDir, scope))
-	budget, cancel := context.WithTimeout(ctx, warpPreflightBudget)
+	saved := rememberedEndpoint(dataDir, scope)
+	candidates := WARPEndpointCandidates(profile, saved.Endpoint)
+
+	var allTrials []EndpointTrial
+	if saved.Endpoint != "" && saved.Noise {
+		pinned := *profile
+		pinned.EndpointIPv4 = saved.Endpoint
+		pinned.Noise = true
+		ok, trial := warpTrialFunc(ctx, cfg, pinned, warpPreflightPort+warpNoisePortOffset)
+		allTrials = append(allTrials, trial)
+		if ok {
+			rememberEndpoint(dataDir, scope, pinned.EndpointIPv4, true)
+			return &pinned, allTrials, nil
+		}
+	}
+
+	winner, plainTrials := preflightWARPBatch(ctx, cfg, profile, candidates, false, warpPreflightPort, warpPlainPreflightBudget)
+	allTrials = append(allTrials, plainTrials...)
+	if winner != nil {
+		rememberEndpoint(dataDir, scope, winner.EndpointIPv4, false)
+		return winner, allTrials, nil
+	}
+
+	if ctx.Err() == nil {
+		winner, noiseTrials := preflightWARPBatch(ctx, cfg, profile, candidates, true, warpPreflightPort+warpNoisePortOffset, warpNoisePreflightBudget)
+		allTrials = append(allTrials, noiseTrials...)
+		if winner != nil {
+			rememberEndpoint(dataDir, scope, winner.EndpointIPv4, true)
+			return winner, allTrials, nil
+		}
+	}
+
+	return nil, allTrials, fmt.Errorf("no WARP endpoint passed the control quorum")
+}
+
+func preflightWARPBatch(ctx context.Context, cfg Config, profile *WARPProfile, candidates []string, noise bool, portBase int, batchBudget time.Duration) (*WARPProfile, []EndpointTrial) {
+	budget, cancel := context.WithTimeout(ctx, batchBudget)
 	defer cancel()
 	type result struct {
 		index   int
@@ -104,26 +175,12 @@ func PreflightWARP(ctx context.Context, cfg Config, profile *WARPProfile, scope 
 			for i := range jobs {
 				pinned := *profile
 				pinned.EndpointIPv4 = candidates[i]
-				trialCfg := cfg
-				trialCfg.Selective, trialCfg.NetworkMode, trialCfg.providerOnly = false, true, true
-				trialCfg.EnableTUN, trialCfg.WARPProfile, trialCfg.NetworkRoutes = false, &pinned, nil
-				trialCfg.ListenPort, trialCfg.ProbeTimeout = warpPreflightPort+i, 5*time.Second
-				attempt, stop := context.WithTimeout(budget, 10*time.Second)
-				trialCfg.Context, trialCfg.startupContext = attempt, attempt
-				s, ok, class, err := startOne(trialCfg, providerAttempt{ID: ProviderWARP})
-				stop()
-				trial := EndpointTrial{Endpoint: candidates[i], Class: class}
-				if s != nil {
-					_ = s.Close()
-				}
+				pinned.Noise = noise
+				ok, trial := warpTrialFunc(budget, cfg, pinned, portBase+i)
 				if ok {
-					trial.Class = FailOK
 					results <- result{i, trial, &pinned}
 					cancel()
 					return
-				}
-				if f := providerFailure(s, ProviderWARP, class, err); f.Stage != "" {
-					trial.Stage = f.Stage
 				}
 				results <- result{i, trial, nil}
 			}
@@ -148,35 +205,31 @@ func PreflightWARP(ctx context.Context, cfg Config, profile *WARPProfile, scope 
 			winner = r.profile
 		}
 	}
-	if winner == nil {
-		return nil, trials, fmt.Errorf("no WARP endpoint passed the control quorum")
-	}
-	rememberEndpoint(dataDir, scope, winner.EndpointIPv4)
-	return winner, trials, nil
+	return winner, trials
 }
 
-func rememberedEndpoint(dataDir, scope string) string {
+func rememberedEndpoint(dataDir, scope string) savedWARPEndpoint {
 	raw, err := os.ReadFile(filepath.Join(dataDir, warpEndpointFile))
 	if err != nil {
-		return ""
+		return savedWARPEndpoint{}
 	}
-	var saved map[string]string
+	var saved map[string]savedWARPEndpoint
 	if json.Unmarshal(raw, &saved) != nil {
-		return ""
+		return savedWARPEndpoint{}
 	}
 	return saved[scope]
 }
 
-func rememberEndpoint(dataDir, scope, endpoint string) {
+func rememberEndpoint(dataDir, scope, endpoint string, noise bool) {
 	path := filepath.Join(dataDir, warpEndpointFile)
-	saved := map[string]string{}
+	saved := map[string]savedWARPEndpoint{}
 	if raw, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(raw, &saved)
 	}
 	if len(saved) > 32 {
-		saved = map[string]string{}
+		saved = map[string]savedWARPEndpoint{}
 	}
-	saved[scope] = endpoint
+	saved[scope] = savedWARPEndpoint{Endpoint: endpoint, Noise: noise}
 	if raw, err := json.Marshal(saved); err == nil {
 		_ = os.WriteFile(path, raw, 0o600)
 	}

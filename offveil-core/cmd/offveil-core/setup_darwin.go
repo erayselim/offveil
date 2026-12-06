@@ -122,6 +122,7 @@ func startService(svc service.Service) error {
 }
 
 func stopService(svc service.Service) error {
+	_ = svc
 	if os.Geteuid() != 0 {
 		return sudoCanonical("stop")
 	}

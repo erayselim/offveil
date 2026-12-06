@@ -23,6 +23,7 @@ const (
 const (
 	ReasonOffline        = "offline"
 	ReasonDNSOnly        = "dns_only_fallback"
+	ReasonDesyncFallback = "desync_fallback"
 	ReasonGroup          = "group_unreachable"
 	ReasonRecovering     = "recovering"
 	ReasonComponent      = "component_unavailable"
@@ -72,19 +73,18 @@ func (e *Engine) networkModeLocked() string {
 	return e.layer
 }
 
-// Caller holds mu. The helper and gateway are required only in the TCP layer.
+// Caller holds mu. The helper and gateway are required only in the TCP layer;
+// when tls_record_fragment fallback is active, the helper is optional.
 func (e *Engine) componentRequiredLocked(component string) bool {
 	switch component {
 	case "dns":
 		return true
-	case "desync", "tunnel":
+	case "desync":
+		return e.layer == layerSelective && !e.desyncFallback
+	case "tunnel":
 		return e.layer == layerSelective
 	}
 	return false
-}
-
-func (e *Engine) recoveryExhaustedLocked(component string) bool {
-	return e.recoveryAttempts[component] >= recoveryBudget
 }
 
 func (e *Engine) refreshNetworkStatusLocked() {
@@ -101,7 +101,11 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	}
 	switch e.layer {
 	case layerSelective:
-		network.Coverage, network.TCPPath, network.Layers.TCP = "dns_web_desync", policy.PathDesync, "up"
+		if e.desyncFallback {
+			network.Coverage, network.TCPPath, network.Layers.TCP = "dns_web_tls_fragment", "tls_record_fragment", "fallback"
+		} else {
+			network.Coverage, network.TCPPath, network.Layers.TCP = "dns_web_desync", policy.PathDesync, "up"
+		}
 		network.BypassFamilies = []string{"ipv4"}
 		if e.tun != nil {
 			info := e.tun.Info()
@@ -113,7 +117,12 @@ func (e *Engine) refreshNetworkStatusLocked() {
 				network.Layers.Tunnel = "ready"
 				for _, path := range info.GroupPaths {
 					if path == tunnel.PathTunnel {
-						network.Layers.Tunnel, network.Coverage = "up", "dns_web_desync_tunnel"
+						network.Layers.Tunnel = "up"
+						if e.desyncFallback {
+							network.Coverage = "dns_web_tls_fragment_tunnel"
+						} else {
+							network.Coverage = "dns_web_desync_tunnel"
+						}
 					}
 				}
 			}
@@ -145,6 +154,9 @@ func (e *Engine) refreshNetworkStatusLocked() {
 		e.state, e.summary, e.lastError = StateActive, "Bağlantı yok", nil
 	case e.layer == layerFallback:
 		network.Reason = ReasonDNSOnly
+		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
+	case e.desyncFallback:
+		network.Reason = ReasonDesyncFallback
 		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
 	case e.persistentUnreachableLocked():
 		network.Reason = ReasonGroup
@@ -255,7 +267,7 @@ func (e *Engine) checkDNSLayerLocked(generation uint64, now time.Time) {
 		e.mu.Unlock()
 		return
 	}
-	ctx, probe, controls, groups := e.sessionContextLocked(), e.directProbe, e.controlHostsLocked(), e.canaryGroupsLocked()
+	ctx, probe, quicProbe, controls, groups := e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked()
 	classify := e.classify
 	if classify == nil {
 		classify = classifyNetwork
@@ -263,7 +275,7 @@ func (e *Engine) checkDNSLayerLocked(generation uint64, now time.Time) {
 	e.mu.Unlock()
 	var result *Classification
 	if due && probe != nil {
-		value := classify(ctx, probe, controls, groups)
+		value := classify(ctx, probe, quicProbe, controls, groups)
 		result = &value
 	}
 	e.mu.Lock()
@@ -303,6 +315,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 		return
 	}
 	var due []*groupState
+	var targets []groupProbeTarget
 	for _, g := range e.groups {
 		if len(g.Hosts) == 0 {
 			continue
@@ -312,6 +325,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 				continue
 			}
 			due = append(due, g)
+			targets = append(targets, probeTarget(g))
 		}
 	}
 	controls, ctx, probe := e.controlHostsLocked(), e.sessionContextLocked(), e.directProbe
@@ -319,7 +333,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 
 	ctx, cancel := context.WithTimeout(ctx, groupProbeBudget)
 	defer cancel()
-	groupResults := probeGroups(session, due)
+	groupResults := probeGroups(session, targets)
 	gatewayControls := probeHosts(session.ProbeTLS, controls)
 	offline := false
 	if !quorum(gatewayControls, controls) && probe != nil {
@@ -350,12 +364,12 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	stamp := now.UTC().Format(time.RFC3339)
 	var action func()
 	for _, g := range due {
-		sig, ok := groupResults[g.ID]
+		res, ok := groupResults[g.ID]
 		if !ok {
 			continue
 		}
-		g.Checked, g.Class, g.CheckedAt = true, string(sig.Class), stamp
-		if sig.Class == tunnel.FailOK {
+		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), stamp
+		if res.Class == tunnel.FailOK {
 			if g.Failures > 0 || g.Unreachable {
 				e.recordFailureLocked(diag.Failure{Component: "network", Event: "group_recovered", Target: g.ID})
 			}
@@ -372,7 +386,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 		}
 		id := g.ID
 		switch {
-		case g.Path == tunnel.PathDesync && now.Sub(g.LastScan) >= groupRetryInterval && e.desyncScan == nil:
+		case g.Path == tunnel.PathDesync && !e.desyncFallback && now.Sub(g.LastScan) >= groupRetryInterval && e.desyncScan == nil:
 			g.LastScan = now
 			action = func() { e.recoverDesyncStrategySession(generation, id) }
 		case g.Path == tunnel.PathDesync:
@@ -404,13 +418,14 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 		return
 	}
 	g.LastEscalation = time.Now()
+	target := probeTarget(g)
 	e.mu.Unlock()
 	err := selective.SetGroupPath(ctx, id, tunnel.PathDesync)
-	sig := tunnel.FailSignal{Class: tunnel.FailConfig}
+	res := groupProbeResult{Class: tunnel.FailConfig}
 	if err == nil {
-		sig = session.ProbeTLS(g.Hosts[0])
+		res = probeGroup(session, target)
 	}
-	if err == nil && sig.Class != tunnel.FailOK {
+	if err == nil && res.Class != tunnel.FailOK {
 		_ = selective.SetGroupPath(ctx, id, tunnel.PathTunnel)
 	}
 	e.mu.Lock()
@@ -419,16 +434,18 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	if err == nil && sig.Class == tunnel.FailOK {
+	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class)
+	if err == nil && res.Class == tunnel.FailOK {
 		g.Path, g.OK, g.Failures, g.Unreachable = tunnel.PathDesync, true, 0, false
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_desync_restored", Target: id})
 	} else {
 		g.Unreachable = true
-		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(sig.Class)})
+		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(res.Class)})
 	}
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()
 	}
+	e.syncDNSQUICDropLocked()
 	e.refreshNetworkStatusLocked()
 	e.publishOperationLocked("")
 }

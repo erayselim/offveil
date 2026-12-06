@@ -33,7 +33,7 @@ export type ConnectionState =
 
 // Protection works but does not cover everything. The last entry is the
 // 1.0.4 beta core's local fallback, kept for mixed-version installs.
-const LIMITED_REASONS = new Set(["dns_only_fallback", "group_unreachable", "remote_transport_unavailable"]);
+const LIMITED_REASONS = new Set(["dns_only_fallback", "desync_fallback", "group_unreachable", "remote_transport_unavailable"]);
 
 export function connectionState(status: ConnectionStatus | null): ConnectionState {
   if (status?.transition === "network_heal") return "reconnecting";

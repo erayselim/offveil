@@ -9,9 +9,9 @@ import (
 	"io"
 	"net"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 	"golang.org/x/net/proxy"
 )
 
@@ -21,12 +21,28 @@ func (s *session) ProbeTLS(host string) FailSignal {
 	if parent == nil {
 		parent = context.Background()
 	}
-	sig := s.probeTLSContext(parent, host)
+	sig := s.probeTLSVersionContext(parent, host, 0)
+	s.recordProbe(sig)
+	return sig
+}
+
+// ProbeTLS12 connects to host:443 through the tunnel SOCKS pinned to TLS 1.2
+// so DPI that inspects plaintext TLS 1.2 server certificates is detected.
+func (s *session) ProbeTLS12(host string) FailSignal {
+	parent := s.cfg.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	sig := s.probeTLSVersionContext(parent, host, tls.VersionTLS12)
 	s.recordProbe(sig)
 	return sig
 }
 
 func (s *session) probeTLSContext(parent context.Context, host string) FailSignal {
+	return s.probeTLSVersionContext(parent, host, 0)
+}
+
+func (s *session) probeTLSVersionContext(parent context.Context, host string, maxVersion uint16) FailSignal {
 	at := time.Now().UTC()
 	sig := FailSignal{
 		Target:     host,
@@ -66,7 +82,7 @@ func (s *session) probeTLSContext(parent context.Context, host string) FailSigna
 		}
 		dialHost = addr.String()
 	}
-	err := tlsViaSOCKS(ctx, s.socks, dialHost, host)
+	err := tlsViaSOCKS(ctx, s.socks, dialHost, host, maxVersion)
 	if err == nil {
 		sig.Class = FailOK
 		return sig
@@ -76,7 +92,7 @@ func (s *session) probeTLSContext(parent context.Context, host string) FailSigna
 	return sig
 }
 
-func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) error {
+func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, maxVersion uint16) error {
 	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		return fmt.Errorf("socks dialer: %w", err)
@@ -100,6 +116,7 @@ func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) er
 		ServerName:         serverName,
 		InsecureSkipVerify: false,
 		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         maxVersion,
 	})
 }
 
@@ -118,8 +135,11 @@ func classifyDialErr(err error) FailClass {
 	if err == nil {
 		return FailOK
 	}
+	if neterr.IsTimeout(err) {
+		return FailTimeout
+	}
 	msg := strings.ToLower(err.Error())
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") || strings.Contains(msg, "i/o timeout") {
+	if strings.Contains(msg, "timeout") || strings.Contains(msg, "i/o timeout") {
 		return FailTimeout
 	}
 	var certificate *tls.CertificateVerificationError
@@ -131,19 +151,16 @@ func classifyDialErr(err error) FailClass {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(msg, "unexpected eof") {
 		return FailEOF
 	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		switch errno {
-		case syscall.ECONNRESET:
-			return FailReset
-		case syscall.ECONNREFUSED:
-			return FailRefused
-		}
+	if neterr.IsReset(err) {
+		return FailReset
+	}
+	if neterr.IsRefused(err) {
+		return FailRefused
 	}
 	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused") {
 		return FailRefused
 	}
-	if strings.Contains(msg, "connection reset") || strings.Contains(msg, "forcibly closed") {
+	if strings.Contains(msg, "connection reset") || strings.Contains(msg, "forcibly closed") || strings.Contains(msg, "connection aborted") || strings.Contains(msg, "broken pipe") {
 		return FailReset
 	}
 	if strings.Contains(msg, "tls:") {
