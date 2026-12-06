@@ -56,13 +56,15 @@ type Tracker struct {
 
 	writeMu sync.Mutex
 
-	mu            sync.Mutex
-	cfg           Config
-	configGen     uint64
-	staticRegexes []*regexp.Regexp
-	trackedPIDs   map[uint32]trackedPID
-	dynamicPaths  []string
-	lastWritten   []string
+	mu                sync.Mutex
+	cfg               Config
+	configGen         uint64
+	staticRegexes     []*regexp.Regexp
+	trackedPIDs       map[uint32]trackedPID
+	dynamicPaths      []string
+	lastWritten       []string
+	lastSnapshot      []ProcessInfo
+	lastSnapshotValid bool
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -178,6 +180,8 @@ func (t *Tracker) UpdateConfig(ctx context.Context, cfg Config) ([]string, error
 	t.configGen++
 	t.staticRegexes = staticRes
 	t.trackedPIDs = make(map[uint32]trackedPID)
+	t.lastSnapshot = append([]ProcessInfo(nil), procs...)
+	t.lastSnapshotValid = len(procs) > 0
 	dyn := t.evaluateSnapshotLocked(procs)
 	t.dynamicPaths = dyn
 	t.lastWritten = append([]string(nil), dyn...)
@@ -218,6 +222,8 @@ func (t *Tracker) scanOnceWithGen(ctx context.Context) ([]string, bool, uint64, 
 		changed := len(t.lastWritten) != 0
 		t.trackedPIDs = make(map[uint32]trackedPID)
 		t.dynamicPaths = nil
+		t.lastSnapshot = nil
+		t.lastSnapshotValid = false
 		t.mu.Unlock()
 		return nil, changed, gen, nil
 	}
@@ -232,6 +238,14 @@ func (t *Tracker) scanOnceWithGen(ctx context.Context) ([]string, bool, uint64, 
 	if t.configGen != gen {
 		return append([]string(nil), t.dynamicPaths...), false, t.configGen, nil
 	}
+	// Fast path: when the OS process snapshot is identical to the previous tick
+	// and config has not changed, dynamicPaths cannot change.
+	if t.lastSnapshotValid && slices.Equal(procs, t.lastSnapshot) {
+		changed := !slices.Equal(t.dynamicPaths, t.lastWritten)
+		return append([]string(nil), t.dynamicPaths...), changed, gen, nil
+	}
+	t.lastSnapshot = append(t.lastSnapshot[:0], procs...)
+	t.lastSnapshotValid = true
 	dyn := t.evaluateSnapshotLocked(procs)
 	t.dynamicPaths = dyn
 	changed := !slices.Equal(dyn, t.lastWritten)

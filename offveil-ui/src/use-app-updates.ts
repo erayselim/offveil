@@ -18,6 +18,7 @@ import { notesFromUpdateBody } from "./whats-new";
 
 const FLASH_MS = 5000;
 const AUTO_CHECK_DELAY_MS = 600;
+const AUTO_CHECK_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 export function useAppUpdates({
   busy,
@@ -44,6 +45,7 @@ export function useAppUpdates({
   const flashTimer = useRef<number | null>(null);
   const inFlight = useRef(false);
   const userWaitingRef = useRef(false);
+  const lastAutoCheckOkAt = useRef(0);
 
   const setPhaseBoth = (next: UpdateUiPhase) => {
     phaseRef.current = next;
@@ -89,6 +91,13 @@ export function useAppUpdates({
       ) {
         return;
       }
+      if (
+        silent &&
+        lastAutoCheckOkAt.current > 0 &&
+        Date.now() - lastAutoCheckOkAt.current < AUTO_CHECK_COOLDOWN_MS
+      ) {
+        return;
+      }
       if (inFlight.current) {
         if (!silent) {
           userWaitingRef.current = true;
@@ -110,11 +119,13 @@ export function useAppUpdates({
         const showResult = userWaitingRef.current;
         userWaitingRef.current = false;
         if (!update) {
+          lastAutoCheckOkAt.current = Date.now();
           replacePending(null);
           if (showResult) flash("upToDate");
           else setPhaseBoth("idle");
           return;
         }
+        lastAutoCheckOkAt.current = Date.now();
         replacePending(update);
         setDownloadPct(0);
         autoDownloadedVer.current = null;
@@ -124,6 +135,7 @@ export function useAppUpdates({
         userWaitingRef.current = false;
         replacePending(null);
         if (isNoNewerRelease(e)) {
+          lastAutoCheckOkAt.current = Date.now();
           if (showResult) flash("upToDate");
           else setPhaseBoth("idle");
         } else if (showResult) {

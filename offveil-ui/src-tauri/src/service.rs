@@ -49,9 +49,14 @@ pub struct BootstrapInfo {
     pub pipe_ok: bool,
 }
 
-fn push_core_names(out: &mut Vec<PathBuf>, dir: &Path) {
-    out.push(dir.join("offveil-core.exe"));
-    out.push(dir.join("offveil-core"));
+fn core_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in ["offveil-core.exe", "offveil-core"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn resolve_core_path() -> Option<PathBuf> {
@@ -62,61 +67,58 @@ pub fn resolve_core_path() -> Option<PathBuf> {
         }
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
+    // Fast path: installed bundles place offveil-core right beside the UI exe
+    // (Windows) or in Contents/Resources (macOS). Short-circuit before walking
+    // ancestor/cwd dev directories.
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            push_core_names(&mut candidates, dir);
-            push_core_names(&mut candidates, &dir.join("offveil-core"));
-            // Tauri macOS resources live in Contents/Resources, binary in Contents/MacOS.
-            if let Some(contents) = dir.parent() {
-                push_core_names(&mut candidates, &contents.join("Resources"));
+            if let Some(found) = core_in_dir(dir)
+                .or_else(|| core_in_dir(&dir.join("offveil-core")))
+                .or_else(|| {
+                    dir.parent()
+                        .and_then(|contents| core_in_dir(&contents.join("Resources")))
+                })
+            {
+                return Some(found);
             }
-            if let Some(repo) = dir.ancestors().find(|p| {
-                p.join("offveil-core").join("offveil-core.exe").is_file()
-                    || p.join("offveil-core").join("offveil-core").is_file()
-                    || p.join("offveil-core")
-                        .join("dist")
-                        .join("offveil-core")
-                        .is_file()
-            }) {
-                push_core_names(&mut candidates, &repo.join("offveil-core"));
-                push_core_names(&mut candidates, &repo.join("offveil-core").join("dist"));
-            }
-            if let Some(repo) = dir.ancestors().nth(4) {
-                push_core_names(&mut candidates, &repo.join("offveil-core"));
-                push_core_names(&mut candidates, &repo.join("offveil-core").join("dist"));
+            for ancestor in dir.ancestors().skip(1) {
+                let core_dir = ancestor.join("offveil-core");
+                if let Some(found) =
+                    core_in_dir(&core_dir).or_else(|| core_in_dir(&core_dir.join("dist")))
+                {
+                    return Some(found);
+                }
             }
         }
     }
 
     if let Ok(cwd) = env::current_dir() {
-        push_core_names(&mut candidates, &cwd);
-        push_core_names(&mut candidates, &cwd.join("offveil-core"));
-        push_core_names(&mut candidates, &cwd.join("offveil-core").join("dist"));
-        push_core_names(&mut candidates, &cwd.join("..").join("offveil-core"));
-        push_core_names(
-            &mut candidates,
-            &cwd.join("..").join("offveil-core").join("dist"),
-        );
-        push_core_names(
-            &mut candidates,
-            &cwd.join("..").join("..").join("offveil-core"),
-        );
-        push_core_names(
-            &mut candidates,
-            &cwd.join("..").join("..").join("offveil-core").join("dist"),
-        );
+        for dir in [
+            cwd.clone(),
+            cwd.join("offveil-core"),
+            cwd.join("offveil-core").join("dist"),
+            cwd.join("..").join("offveil-core"),
+            cwd.join("..").join("offveil-core").join("dist"),
+            cwd.join("..").join("..").join("offveil-core"),
+            cwd.join("..").join("..").join("offveil-core").join("dist"),
+        ] {
+            if let Some(found) = core_in_dir(&dir) {
+                return Some(found);
+            }
+        }
     }
 
     if let Ok(pf) = env::var("ProgramFiles") {
-        push_core_names(&mut candidates, &PathBuf::from(pf).join("offveil"));
+        if let Some(found) = core_in_dir(&PathBuf::from(pf).join("offveil")) {
+            return Some(found);
+        }
     }
-    candidates.push(PathBuf::from(
-        "/Library/Application Support/offveil/offveil-core",
-    ));
+    let darwin_core = PathBuf::from("/Library/Application Support/offveil/offveil-core");
+    if darwin_core.is_file() {
+        return Some(darwin_core);
+    }
 
-    candidates.into_iter().find(|c| c.is_file())
+    None
 }
 
 #[cfg(windows)]
@@ -203,11 +205,13 @@ fn elevation_required(code: u32) -> bool {
 
 fn wait_for_pipe(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_millis(50);
     while Instant::now() < deadline {
         if core_ipc::is_reachable() {
             return true;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(step);
+        step = (step + Duration::from_millis(50)).min(Duration::from_millis(150));
     }
     false
 }

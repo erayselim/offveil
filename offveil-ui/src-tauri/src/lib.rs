@@ -611,7 +611,6 @@ fn page_fade(win: &tauri::WebviewWindow, hide: bool) {
 
 fn finish_reveal(win: &tauri::WebviewWindow) {
     page_set_hidden_now(win, true);
-    apply_native_chrome(win);
     set_dwm_cloaked(win, false);
     page_fade(win, false);
 }
@@ -622,7 +621,6 @@ fn reveal_webview(win: &tauri::WebviewWindow) {
     set_webview_memory_target(win, false, gen);
     let _ = win.app_handle().emit("window-revealing", ());
     set_dwm_cloaked(win, true);
-    apply_native_chrome(win);
     page_set_hidden_now(win, true);
     let _ = win.set_skip_taskbar(true);
     let _ = win.show();
@@ -954,7 +952,10 @@ pub fn run() {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
-            autostart::sync_on_launch(app.handle());
+            let autostart_app = app.handle().clone();
+            std::thread::spawn(move || {
+                autostart::sync_on_launch(&autostart_app);
+            });
             autoconnect::spawn(app.handle());
 
             if let Some(win) = app.get_webview_window("main") {

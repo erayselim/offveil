@@ -104,7 +104,7 @@ func Load(ctx context.Context, opts LoadOptions) (Snapshot, error) {
 	}
 
 	// 4) Remote update (best-effort)
-	updated, err := tryRemoteUpdate(ctx, opts.HTTPClient, ch, pubHex, snap, opts.Now)
+	updated, err := tryRemoteUpdate(ctx, opts.HTTPClient, ch, pubHex, opts.Now)
 	if err != nil {
 		slog.Warn("ruleset: remote update skipped", "err", err)
 		return snap, nil
@@ -115,7 +115,7 @@ func Load(ctx context.Context, opts LoadOptions) (Snapshot, error) {
 	return snap, nil
 }
 
-func tryRemoteUpdate(ctx context.Context, client *http.Client, ch Channel, pubHex string, current Snapshot, now func() time.Time) (*Snapshot, error) {
+func tryRemoteUpdate(ctx context.Context, client *http.Client, ch Channel, pubHex string, now func() time.Time) (*Snapshot, error) {
 	cacheDir, err := CacheDir()
 	if err != nil {
 		return nil, err
@@ -124,7 +124,7 @@ func tryRemoteUpdate(ctx context.Context, client *http.Client, ch Channel, pubHe
 	if b, err := os.ReadFile(metaPath); err == nil {
 		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b))); err == nil {
 			interval := time.Duration(ch.UpdateIntervalHours) * time.Hour
-			if now().Sub(t) < interval && current.Source == "cache" {
+			if now().Sub(t) < interval {
 				return nil, nil
 			}
 		}

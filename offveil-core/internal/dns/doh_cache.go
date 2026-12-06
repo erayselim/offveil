@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	dohCacheEntries = 256
-	dohCacheMaxTTL  = time.Minute
+	dohCacheEntries = 1024
+	dohCacheMaxTTL  = 5 * time.Minute
 	dohCacheMaxSize = 4096
 )
 
@@ -141,22 +141,24 @@ func (c *DoHClient) resolveFlight(ctx context.Context, key string, packed []byte
 		if ttl := cacheableTTL(query, response, c.poison); ttl > 0 {
 			now := time.Now()
 			if c.cache == nil {
-				c.cache = make(map[string]dohCacheEntry)
+				c.cache = make(map[string]dohCacheEntry, 64)
 			}
-			// Remove expired entries first, then evict the nearest expiry.
-			var oldestKey string
-			var oldest time.Time
-			for k, entry := range c.cache {
-				if !now.Before(entry.expires) {
-					delete(c.cache, k)
-					continue
-				}
-				if oldest.IsZero() || entry.expires.Before(oldest) {
-					oldestKey, oldest = k, entry.expires
-				}
-			}
+			// Only scan for expired/oldest eviction when the cache reaches capacity.
 			if len(c.cache) >= dohCacheEntries {
-				delete(c.cache, oldestKey)
+				var oldestKey string
+				var oldest time.Time
+				for k, entry := range c.cache {
+					if !now.Before(entry.expires) {
+						delete(c.cache, k)
+						continue
+					}
+					if oldest.IsZero() || entry.expires.Before(oldest) {
+						oldestKey, oldest = k, entry.expires
+					}
+				}
+				if len(c.cache) >= dohCacheEntries && oldestKey != "" {
+					delete(c.cache, oldestKey)
+				}
 			}
 			c.cache[key] = dohCacheEntry{response.Copy(), endpoint, now, now.Add(ttl)}
 		}

@@ -1,7 +1,7 @@
 "use client";
 
-import type { Transition, Variants } from "motion/react";
-import { motion, useAnimation } from "motion/react";
+import { useAnimation, type Transition, type Variants } from "motion/react";
+import * as motion from "motion/react-m";
 import type { HTMLAttributes } from "react";
 import { forwardRef, useCallback, useImperativeHandle, useRef } from "react";
 

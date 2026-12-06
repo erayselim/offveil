@@ -112,8 +112,9 @@ mod windows_theme {
                 return;
             }
             loop {
-                // Arm before reading, so a change between reading and waiting
-                // is retained by the event. This also handles a new Personalize key.
+                // Arm before waiting so a change between reading and waiting
+                // is retained by the event. The initial icon was already set
+                // during setup, so only refresh after a registry notification.
                 if RegNotifyChangeKeyValue(
                     key,
                     1,
@@ -122,6 +123,9 @@ mod windows_theme {
                     1,
                 ) != ERROR_SUCCESS
                 {
+                    break;
+                }
+                if WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
                     break;
                 }
                 let handle = app.clone();
@@ -137,9 +141,6 @@ mod windows_theme {
                     })
                     .is_err()
                 {
-                    break;
-                }
-                if WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
                     break;
                 }
             }

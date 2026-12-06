@@ -81,3 +81,14 @@ func TestTUNStartupCancellationStopsRetry(t *testing.T) {
 		t.Fatalf("retry escaped canceled session: calls=%d err=%v", calls, err)
 	}
 }
+
+func TestWithDefaultEnvSetsGoMemLimitWithoutOverriding(t *testing.T) {
+	added := withDefaultEnv([]string{"PATH=C:\\Windows"}, "GOMEMLIMIT", "192MiB")
+	if len(added) != 2 || added[1] != "GOMEMLIMIT=192MiB" {
+		t.Fatalf("unexpected default env: %v", added)
+	}
+	kept := withDefaultEnv([]string{"gomemlimit=512MiB", "PATH=C:\\Windows"}, "GOMEMLIMIT", "192MiB")
+	if len(kept) != 2 || kept[0] != "gomemlimit=512MiB" {
+		t.Fatalf("existing GOMEMLIMIT was overridden: %v", kept)
+	}
+}

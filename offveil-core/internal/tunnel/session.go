@@ -292,6 +292,7 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 	s.child, s.startupAttempts, err = startWithTUNRetryHook(startup, windowsTUN, closeOrphanTUN, func(readiness context.Context) (*proc.Child, error) {
 		// The process belongs to the protection session, not the readiness deadline.
 		cmd := exec.CommandContext(ctx, bin, "run", "-c", cfgPath)
+		cmd.Env = withDefaultEnv(os.Environ(), "GOMEMLIMIT", "192MiB")
 		stderr := &proc.TailBuffer{}
 		s.mu.Lock()
 		s.stderr = stderr
@@ -636,6 +637,16 @@ func resolveDataDir(explicit string) (string, error) {
 	}
 	dir := filepath.Join("data")
 	return dir, os.MkdirAll(dir, 0o700)
+}
+
+func withDefaultEnv(base []string, key, value string) []string {
+	prefix := key + "="
+	for _, entry := range base {
+		if len(entry) >= len(prefix) && strings.EqualFold(entry[:len(prefix)], prefix) {
+			return base
+		}
+	}
+	return append(append([]string(nil), base...), prefix+value)
 }
 
 func resolveBinary(explicit string) (string, error) {

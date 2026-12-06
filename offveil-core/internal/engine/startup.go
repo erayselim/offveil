@@ -14,6 +14,7 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
+	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/policy"
 	"github.com/erayselim/offveil/offveil-core/internal/proc"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -96,9 +97,13 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.cleanup.Register("job", func() error { return job.Close() })
 	publish("ruleset")
 	load := e.loadRuleset
+	refreshRemoteRuleset := false
 	if load == nil {
+		refreshRemoteRuleset = os.Getenv("OFFVEIL_RULESET_SKIP_UPDATE") != "1"
 		load = func(ctx context.Context) (ruleset.Snapshot, error) {
-			return ruleset.Load(ctx, ruleset.LoadOptions{SkipRemote: os.Getenv("OFFVEIL_RULESET_SKIP_UPDATE") == "1"})
+			// Load verified cache / embedded policy synchronously so Start never
+			// stalls on remote HTTP; refresh the cache in the background after.
+			return ruleset.Load(ctx, ruleset.LoadOptions{SkipRemote: true})
 		}
 	}
 	rctx, cancel := context.WithTimeout(e.sessionContextLocked(), 10*time.Second)
@@ -107,6 +112,14 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	if err != nil {
 		slog.Warn("engine: ruleset unavailable, using embedded network policy", "err", err)
 		rs = ruleset.MustLoadEmbedded()
+	}
+	if refreshRemoteRuleset {
+		bgParent := e.sessionContextLocked()
+		go func() {
+			bgCtx, bgCancel := context.WithTimeout(bgParent, 10*time.Second)
+			defer bgCancel()
+			_, _ = ruleset.Load(bgCtx, ruleset.LoadOptions{})
+		}()
 	}
 	e.rulesetSnap = &rs
 	e.extraProbeHosts = append([]string(nil), rs.Doc.ProbeHosts()...)
@@ -170,11 +183,25 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	})
 	dnsInfo := dnsSession.Info()
 	e.dnsInfo = &dnsInfo
-	publish("network")
+	publish("classify")
 	lookup := e.networkLookupLocked(false)
-	nctx, cancel := context.WithTimeout(e.sessionContextLocked(), 4*time.Second)
-	identity := lookup(nctx)
-	cancel()
+	identityCh := make(chan netinfo.Info, 1)
+	nctx, ncancel := context.WithTimeout(e.sessionContextLocked(), 4*time.Second)
+	go func() {
+		defer ncancel()
+		identityCh <- lookup(nctx)
+	}()
+
+	egress := ""
+	if capInfo.Egress != nil {
+		egress = capInfo.Egress.Name
+	}
+	resolve := e.resolveLocked()
+	e.directProbe = newDirectProbe(egress, resolve)
+	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
+	e.classifyNowLocked()
+
+	identity := <-identityCh
 	if e.policy == nil {
 		e.policy = policy.NewStore()
 	}
@@ -186,16 +213,6 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 		}
 	}
 	e.ensureSplitStoreLocked()
-
-	publish("classify")
-	egress := ""
-	if capInfo.Egress != nil {
-		egress = capInfo.Egress.Name
-	}
-	resolve := e.resolveLocked()
-	e.directProbe = newDirectProbe(egress, resolve)
-	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
-	e.classifyNowLocked()
 
 	if e.classification.DPI == DPINone {
 		e.layer = layerDNS

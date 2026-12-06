@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/capture"
 	"github.com/erayselim/offveil/offveil-core/internal/cleanup"
@@ -410,5 +411,35 @@ func TestDefaultConnectionTestUsesOnlyIndependentControls(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, ruleset.DefaultControlHosts()) {
 		t.Fatalf("default controls: %v", got)
+	}
+}
+
+func TestStartupRunsNetInfoAndClassifyInParallel(t *testing.T) {
+	netStarted := make(chan struct{})
+	classifyStarted := make(chan struct{})
+	eng := newTestEngine(t).
+		WithNetInfo(func(ctx context.Context) netinfo.Info {
+			close(netStarted)
+			select {
+			case <-classifyStarted:
+			case <-time.After(2 * time.Second):
+				t.Error("classify did not start concurrently with netinfo lookup")
+			case <-ctx.Done():
+			}
+			return netinfo.Info{ASN: "64512", ISPHint: "Parallel ISP", Fingerprint: "parfp"}
+		}).
+		WithClassifier(func(ctx context.Context, _ engine.DirectProbe, _ engine.DirectProbe, _ []string, _ []ruleset.CanaryGroup) engine.Classification {
+			close(classifyStarted)
+			select {
+			case <-netStarted:
+			case <-time.After(2 * time.Second):
+				t.Error("netinfo lookup did not start concurrently with classify")
+			case <-ctx.Done():
+			}
+			return engine.Classification{DPI: engine.DPINone, CheckedAt: "2026-10-27T00:00:00Z"}
+		})
+	st, rpcErr := eng.Start("auto")
+	if rpcErr != nil || !st.Protection {
+		t.Fatalf("parallel startup failed: status=%+v err=%v", st, rpcErr)
 	}
 }
