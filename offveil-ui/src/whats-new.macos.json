@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0-beta.2",
+  "version": "1.1.0-beta.3",
   "notes": {
-    "tr": "Uygulama bazlı bölünmüş tünelleme eklendi. macOS'ta yüksek bağlantı limiti ve daha kararlı uyandırma/kurtarma ile güncellendi.",
-    "en": "Added per-app split tunneling. Updated macOS with higher connection limits and steadier wake recovery."
+    "tr": "Daha hızlı açılış ve bağlanma, küçültülen uygulama boyutu ve daha düşük bellek kullanımı. DNS önbelleği ve arka plan süreç takibi optimize edildi.",
+    "en": "Faster startup and connection, smaller app binary, and lower memory usage. Optimized DNS caching and background process tracking."
   }
 }
