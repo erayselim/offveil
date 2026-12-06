@@ -45,6 +45,8 @@ Responses preserve the request ID and return either a result or an RPC error:
 | diagnostics | none | DiagnosticsBundle with the redacted report inline |
 | repair | none | stopped Status plus best-effort restore steps |
 | shutdown | none | stops protection and the demand-start service |
+| split_tunnel_get | none | SplitTunnelConfig (`version`, `mode`, `apps`) |
+| split_tunnel_set | `mode` (`all` \| `inclusive` \| `exclusive`), `apps` | normalized SplitTunnelConfig; applies live when selective gateway is running |
 
 Error codes are `not_running`, `already_running`, `privilege`, `tun_failed`,
 `engine_failed`, `internal` and `bad_request`. `mode` accepts only `auto`.
@@ -113,8 +115,27 @@ or `starting` and `protection=false`; the UI shows reconnection while the
 operation is pending. Explicit Stop clears it and cancels the pending restart.
 
 Optional diagnostics fields include `capture`, `dns`, `desync`, `tunnel`,
-`ruleset`, `expand`, `udp`, `heal` and `network`. New fields remain optional
-for older IPC clients.
+`ruleset`, `expand`, `udp`, `heal`, `network` and `split_tunnel`. New fields
+remain optional for older IPC clients.
+
+### Split tunneling
+
+`split_tunnel_get` and `split_tunnel_set` exchange `SplitTunnelConfig`:
+
+```json
+{
+  "version": 1,
+  "mode": "exclusive",
+  "apps": [
+    {"id":"0123456789abcdef","name":"App","path":"C:\\Apps\\App\\app.exe","match_scope":"directory"}
+  ]
+}
+```
+
+- `mode` is `all` (default), `inclusive` (only listed apps) or `exclusive` (listed apps bypass to `direct`).
+- `apps` holds up to 256 entries. Each entry requires an absolute path without control characters or null bytes (`path` max 4096 bytes, `name` max 256 bytes). Unknown JSON fields and invalid values return `bad_request`.
+- Core normalizes paths, deduplicates case-insensitively on Windows and case-sensitively on macOS, derives a stable `id`, and reports `match_scope` (`directory`, `bundle` or `exact`).
+- `Status.split_tunnel` and `diagnostics.json` `split_tunnel` expose only `{"mode":"...","app_count":N}`; application names and file paths never appear in status or support exports.
 
 ### Test and support results
 
@@ -220,5 +241,6 @@ rebuilds the stack.
 
 Core uses kill-on-close child ownership and one Wait per process. Cleanup is
 best-effort in reverse ownership order: gateway and helper, resolver, capture,
-job. No credentials, public IPs, SSID, account data, raw provider responses or
-browsing DNS history enter support exports.
+job. No credentials, public IPs, SSID, account data, raw provider responses,
+browsing DNS history or split-tunnel application names/paths enter support
+exports.

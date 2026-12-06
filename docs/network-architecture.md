@@ -55,6 +55,38 @@ sends random non-WireGuard packets on the same 5-tuple before each WireGuard
 Handshake Initiation. A configured Reality server is used when WARP is not
 reachable.
 
+## Per-app split tunneling
+
+By default (`all`), every application follows the active layers and the gateway
+omits process lookup (`route.find_process`) and local split rule-sets for zero
+extra overhead. When set to `inclusive` (only selected apps) or `exclusive`
+(selected apps bypass), core enables process resolution in sing-box and loads a
+local `split-apps.json` rule-set.
+
+- **Rule order and `socks-in` isolation.** The split-tunnel rule matches only
+  `inbound: ["tun-in"]`, placed right after `ExcludeSuffixes` and before
+  `tls_record_fragment` fallback, QUIC drop, canary selectors and general TCP
+  80/443 desync. Bypassed apps exit on `direct`, while core's own `socks-in`
+  probes stay unaffected even in `inclusive` mode.
+- **Child process coverage.** Static matching covers the first packet: on
+  Windows, private install roots (climbing Squirrel `app-X.Y.Z` subdirectories)
+  match by directory prefix; on macOS, `.app` bundles match by bundle prefix.
+  Shared system or user folders (`Windows`, `System32`, `Program Files`,
+  `Desktop`, `Downloads`, `%TEMP%`, `/usr/bin`, `/Applications`) never expand
+  and match only the exact binary path. All paths are regex-escaped before
+  compiling. For out-of-tree children (such as a launcher spawning a binary in
+  another folder), core tracks the parent-child PID tree, skips OS shells and
+  brokers, and writes updates atomically to `split-apps.json`.
+- **Live updates.** Adding or removing apps within `inclusive` or `exclusive`
+  mode hot-reloads `split-apps.json` and closes only open `tun-in` connections
+  whose outbound conflicts with the new rule through the loopback control API,
+  keeping TUN up. Switching modes (`all` / `inclusive` / `exclusive`) rebuilds
+  the gateway.
+- **DNS layer boundary.** On Windows, system DNS queries originate from the
+  shared DNS Client service (`svchost.exe`), so the local DoH stub remains
+  system-wide. Per-app split tunneling applies to the TUN, desync and selective
+  tunnel layers.
+
 ## Canary groups
 
 Groups come from the signed ruleset (`ruleset/active.json`, schema 3).
@@ -101,8 +133,11 @@ rebuilds the stack.
 ## Validation
 
 Unit tests cover the generated gateway (no full-tunnel route, exclusion order,
-selector defaults, IPv4-only capture), the pass-through chain, ruleset limits,
-classification, group escalation, fallback and the update channels. Native
-tests run `sing-box check` on every configuration and switch selectors on a live
-gateway without TUN. TUN traffic, MTU and cleanup need a physical device on the
-affected ISP; see the beta checklist in [releases](releases.md).
+selector defaults, IPv4-only capture, split-tunnel rule order and `socks-in`
+isolation), per-app path scoping and regex escaping, dynamic child tracking,
+diagnostics privacy, the pass-through chain, ruleset limits, classification,
+group escalation, fallback and the update channels. Native tests run
+`sing-box check` on every configuration, switch selectors and hot-reload local
+split rule-sets on a live gateway without TUN. TUN traffic, MTU and cleanup
+need a physical device on the affected ISP; see the beta checklist in
+[releases](releases.md).
