@@ -1,6 +1,9 @@
 package appservice
 
 import (
+	"encoding/xml"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 )
@@ -15,6 +18,56 @@ func TestDarwinLaunchdOptionsDemandStart(t *testing.T) {
 	}
 	if v, _ := opt["UserService"].(bool); v {
 		t.Fatal("UserService must be false (LaunchDaemon, not LaunchAgent)")
+	}
+	tmpl, ok := opt["LaunchdConfig"].(string)
+	if !ok || tmpl == "" {
+		t.Fatal("LaunchdConfig template must be set for file descriptor limits")
+	}
+	wantLimit := fmt.Sprintf("<key>NumberOfFiles</key>\n\t\t<integer>%d</integer>", DarwinNumberOfFiles)
+	if !strings.Contains(tmpl, "<key>SoftResourceLimits</key>") {
+		t.Fatal("LaunchdConfig missing SoftResourceLimits")
+	}
+	if !strings.Contains(tmpl, "<key>HardResourceLimits</key>") {
+		t.Fatal("LaunchdConfig missing HardResourceLimits")
+	}
+	if strings.Count(tmpl, wantLimit) != 2 {
+		t.Fatalf("LaunchdConfig expected NumberOfFiles=%d in both soft and hard limits:\n%s", DarwinNumberOfFiles, tmpl)
+	}
+	for _, bad := range []string{"{{.Name", "{{.Path", "{{.KeepAlive", "{{.RunAtLoad", "{{.SessionCreate"} {
+		if strings.Contains(tmpl, bad) {
+			t.Fatalf("LaunchdConfig must use kardianos/service v1.3 bare keys, found %s", bad)
+		}
+	}
+	// Render placeholders as kardianos/service does and verify well-formed XML.
+	rendered := strings.NewReplacer(
+		"{{if EnvVars}}", "",
+		"{{range EnvVars}}{{.}}\n{{end}}", "",
+		"{{if ChRoot}}", "",
+		"{{if StandardErrorPath}}", "",
+		"{{if StandardOutPath}}", "",
+		"{{if UserName}}", "",
+		"{{if WorkingDirectory}}", "",
+		"{{range Arguments}}", "",
+		"{{end}}", "",
+		"{{KeepAlive}}", "false",
+		"{{RunAtLoad}}", "false",
+		"{{SessionCreate}}", "false",
+		"{{Name | html}}", Name,
+		"{{Path | html}}", CanonicalBinary(),
+		"{{. | html}}", "",
+		"{{ChRoot | html}}", "",
+		"{{StandardErrorPath | html}}", "/var/log/offveil-core.err.log",
+		"{{StandardOutPath | html}}", "/var/log/offveil-core.out.log",
+		"{{UserName | html}}", "",
+		"{{WorkingDirectory | html}}", "",
+	).Replace(tmpl)
+	dec := xml.NewDecoder(strings.NewReader(rendered))
+	for {
+		if _, err := dec.Token(); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatalf("rendered LaunchDaemon plist is not valid XML: %v\n%s", err, rendered)
+		}
 	}
 }
 

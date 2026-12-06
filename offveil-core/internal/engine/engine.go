@@ -124,8 +124,8 @@ type Engine struct {
 	dnsConfig          *offdns.Config
 	desyncConfig       *desync.Config
 	tunnelConfig       *tunnel.Config
-	recoveryAttempts   map[string]int
-	lastRecovery       time.Time
+	recovery           map[string]*componentRecovery
+	nowFn              func() time.Time
 	lastPathCheck      time.Time
 	failureKey         string
 	networkCheck       *NetworkHealth
@@ -136,27 +136,36 @@ type Engine struct {
 
 	// Layered protection (1.1): DNS always, TCP desync when the network
 	// filters, a tunnel only for groups that desync cannot open.
-	layer          string
-	layerReason    string
-	layerRetries   int
-	lastLayerTry   time.Time
-	layerCleanup   bool
-	classification *Classification
-	lastClassify   time.Time
-	reclassify     bool
-	groups         []*groupState
-	groupWork      bool
-	monitorRound   int
+	layer           string
+	layerReason     string
+	layerRetries    int
+	lastLayerTry    time.Time
+	layerCleanup    bool
+	desyncFallback  bool
+	lastDesyncRetry time.Time
+	classification  *Classification
+	lastClassify    time.Time
+	reclassify      bool
+	groups          []*groupState
+	groupWork       bool
+	monitorRound    int
 	directProbe     DirectProbe
+	quicProbe       DirectProbe
 	tunnelTrials    []tunnel.EndpointTrial
 	attachTook      string
 	lastRebuildFail time.Time
+
+	dnsIPv4Only         bool
+	dnsQUICDropAll      bool
+	dnsQUICDropSuffixes []string
+	dnsQUICDropExcept   []string
 
 	forceLayer    func() bool
 	classify      ClassifyFunc
 	prepareTunnel TunnelPrepareFunc
 	takeSnapshot  func() (*capture.Snapshot, error)
 	closeOrphan   func() error
+	flushDNS      func()
 
 	// Last active-session support snapshot (kept after Stop so diag stays useful).
 	lastSupport *diag.Input
@@ -195,6 +204,12 @@ func (e *Engine) WithAdapterCleanup(fn func() error) *Engine {
 	return e
 }
 
+// WithFlushDNS overrides OS resolver cache flushing; nil disables it (unit tests).
+func (e *Engine) WithFlushDNS(fn func()) *Engine {
+	e.flushDNS = fn
+	return e
+}
+
 func New(reg *cleanup.Registry) *Engine {
 	e := &Engine{
 		state:        StateStopped,
@@ -209,6 +224,7 @@ func New(reg *cleanup.Registry) *Engine {
 		forceLayer:   forcedTCPLayer,
 		closeOrphan:  capture.CloseOrphanAdapter,
 		takeSnapshot: capture.TakeSnapshot,
+		flushDNS:     offdns.FlushResolverCache,
 		targets:      networkTargets("none", false),
 	}
 	e.publishOperationLocked("")
@@ -316,6 +332,7 @@ func (e *Engine) stopLocked() (*ipc.Status, *ipc.RPCError) {
 	// Keep lastProbe + lastSupport for diagnostics after stop.
 	e.doh = nil
 	e.cap, e.dns, e.des, e.tun, e.job = nil, nil, nil, nil, nil
+	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
 	e.expandSeen = nil
 	e.targets = networkTargets("none", false)
 	e.networkCheck = nil
@@ -384,6 +401,7 @@ func (e *Engine) CrashCleanup(reason string) {
 	e.dnsInfo = nil
 	e.desyncInfo = nil
 	e.tunnelInfo = nil
+	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
 	e.lastProbe = nil
 	e.doh = nil
 	e.state = StateStopped
@@ -462,10 +480,7 @@ func (e *Engine) silentReprobeSession(generation uint64) {
 		e.mu.Unlock()
 		return
 	}
-	netFn := e.lookupNet
-	if netFn == nil {
-		netFn = netinfo.Lookup
-	}
+	netFn := e.networkLookupLocked(true)
 	expired := e.policy.ExpiredDomains()
 	doh := e.doh
 	probeFn := e.runProbe
@@ -620,7 +635,7 @@ func (e *Engine) statusLocked() *ipc.Status {
 		st.Expand = exp
 	}
 	if e.protection {
-		st.UDP = udp.ForOutbound(hint)
+		st.UDP = udp.ForSelective(hint, e.layer == layerSelective && e.quicFilteredLocked())
 	}
 	if h := e.healInfoLocked(); h != nil {
 		st.Heal = h
@@ -697,17 +712,41 @@ func attachCaptureAdapter(parent context.Context, sess capture.Session, name str
 	}
 }
 
-func tunUp(s tunnel.Session) bool {
-	if s == nil {
-		return false
-	}
-	ti := s.Info()
-	return ti.Up && (ti.LastProbe == tunnel.FailOK || ti.LastProbe == "")
-}
-
 func egressIPv4(info *capture.Info) string {
 	if info == nil || info.Egress == nil {
 		return ""
 	}
 	return info.Egress.IPv4
+}
+
+// networkLookupLocked returns a physical-egress, DoH-backed netinfo lookup.
+// When refreshEgress is true it re-reads the current physical interface so
+// interface switches (e.g. Wi-Fi to Ethernet) do not bind to a stale NIC.
+func (e *Engine) networkLookupLocked(refreshEgress bool) NetInfoFunc {
+	if e.lookupNet != nil {
+		return e.lookupNet
+	}
+	doh := e.doh
+	resolve := e.resolveLocked()
+	egress := ""
+	if e.captureInfo != nil && e.captureInfo.Egress != nil {
+		egress = e.captureInfo.Egress.Name
+	}
+	var takeSnapshot func() (*capture.Snapshot, error)
+	if refreshEgress {
+		takeSnapshot = e.takeSnapshot
+	}
+	return func(ctx context.Context) netinfo.Info {
+		iface := egress
+		if takeSnapshot != nil {
+			if snap, err := takeSnapshot(); err == nil && snap != nil && snap.Egress != nil && snap.Egress.Name != "" {
+				iface = snap.Egress.Name
+			}
+		}
+		return netinfo.LookupWithOptions(ctx, netinfo.Options{
+			DoH:         doh,
+			DialContext: tunnel.PhysicalDialer(iface, 2*time.Second).DialContext,
+			Resolve:     resolve,
+		})
+	}
 }

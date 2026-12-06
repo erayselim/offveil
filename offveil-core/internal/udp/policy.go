@@ -46,6 +46,17 @@ func ForOutbound(path string) Info {
 	}
 }
 
+// ForSelective reports UDP/QUIC posture for the selective gateway, switching
+// to general QUIC drop outside exclusions when QUIC filtering is measured.
+func ForSelective(path string, quicFiltered bool) Info {
+	info := ForOutbound(path)
+	if quicFiltered && info.Quic == QuicDropForDesyncGroups {
+		info.Quic = QuicDrop
+		info.Note = "UDP uses the physical network; QUIC is dropped outside exclusions so clients fall back to TCP, and tunneled groups carry their own UDP/QUIC."
+	}
+	return info
+}
+
 // QuicRejectRule matches the protocol, never a UDP port or application identity.
 func QuicRejectRule() map[string]any {
 	return map[string]any{"protocol": "quic", "action": "reject", "method": "drop"}

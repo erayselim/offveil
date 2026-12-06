@@ -43,7 +43,8 @@ func helperControlQuorum(session desync.Session, hosts []string) bool {
 	return len(hosts) >= 2 && passed >= 2
 }
 
-// scanCandidatesLocked merges built-in candidates with signed ruleset ones.
+// scanCandidatesLocked prioritizes TTL-independent tlsrec variants and signed
+// ruleset candidates ahead of non-tlsrec built-in fallbacks.
 func (e *Engine) scanCandidatesLocked() []desync.Strategy {
 	var extra []desync.Strategy
 	if e.rulesetSnap != nil {
@@ -53,12 +54,48 @@ func (e *Engine) scanCandidatesLocked() []desync.Strategy {
 			e.recordFailureLocked(diag.Failure{Component: "desync", Event: "strategy_rejected", Reason: diag.Scrub(err.Error())})
 		}
 	}
-	return desync.MergeCandidates(desync.NativeScanCandidates(), extra)
+	return desync.PrioritizeCandidates(extra, desync.NativeScanCandidates())
+}
+
+// healthyDesyncSiblingsLocked returns the first probe host and gateway targets
+// for other canary groups that are currently healthy on desync.
+func (e *Engine) healthyDesyncSiblingsLocked(excludeID string) ([]string, []groupProbeTarget) {
+	var hosts []string
+	var targets []groupProbeTarget
+	for _, other := range e.groups {
+		if other.ID == excludeID || other.Path != tunnel.PathDesync || !other.OK || len(other.Hosts) == 0 {
+			continue
+		}
+		firstHost := other.Hosts[0]
+		hosts = append(hosts, firstHost)
+		var tls12 []string
+		if len(other.TLS12Hosts) > 0 {
+			tls12 = []string{other.TLS12Hosts[0]}
+		}
+		targets = append(targets, groupProbeTarget{id: other.ID, hosts: []string{firstHost}, tls12Hosts: tls12})
+	}
+	return hosts, targets
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, s := range items {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		dst = append(dst, s)
+	}
+	return dst
 }
 
 // recoverDesyncStrategySession searches for a strategy that opens the failing
-// group's canary without breaking neutral controls. A strategy is adopted
-// only after the real helper and the gateway open that canary too.
+// group's canary without breaking neutral controls or already-healthy desync
+// groups. Candidates are scanned directly and the winner is adopted only after
+// PassThroughFirst(winner) passes on both the live helper and the gateway.
 func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string) {
 	e.mu.Lock()
 	g := e.groupLocked(groupID)
@@ -69,7 +106,8 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		return
 	}
 	hosts := e.controlHostsLocked()
-	required := append([]string(nil), g.Hosts...)
+	siblingHosts, siblingTargets := e.healthyDesyncSiblingsLocked(g.ID)
+	required := appendUniqueStrings(append([]string(nil), g.Hosts...), siblingHosts...)
 	requiredTLS12 := append([]string(nil), g.TLS12Hosts...)
 	target := probeTarget(g)
 	original, dataplane, cfg := e.des, e.tun, *e.desyncConfig
@@ -86,7 +124,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	e.publishOperationLocked("desync_scan")
 	e.mu.Unlock()
 	result := scan(ctx, desync.ScanConfig{
-		Required: required, RequiredTLS12: requiredTLS12, VerifyHosts: hosts, VerifyQuorum: 2, PassThroughFirst: true, Candidates: candidates,
+		Required: required, RequiredTLS12: requiredTLS12, VerifyHosts: hosts, VerifyQuorum: 2, Candidates: candidates,
 		Timeout: desync.ScanEnvTimeout(), SkipIDs: map[string]struct{}{desync.BaseID(cfg.Strategy.ID): {}},
 		Start: desync.StartFunc(start), Resolve: cfg.Resolve, AssignJob: cfg.AssignJob,
 		BinaryPath: cfg.BinaryPath, ConnIP: cfg.ConnIP, BindInterface: cfg.BindInterface,
@@ -127,7 +165,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	}
 	e.des = nil
 	winner := cfg
-	winner.Strategy, winner.ProbeHost, winner.ProbeTimeout = result.Strategy, "", desync.ScanPerStrategyTimeout
+	winner.Strategy, winner.ProbeHost, winner.ProbeTimeout = desync.PassThroughFirst(result.Strategy), "", desync.ScanPerStrategyTimeout
 	e.mu.Unlock()
 	next, err := start(winner)
 	verified := err == nil && next != nil && next.Info().Up && ctx.Err() == nil
@@ -137,6 +175,14 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		if verified {
 			gatewayCheck = probeGroup(dataplane, target)
 			verified = gatewayCheck.Class == tunnel.FailOK
+		}
+		if verified && len(siblingTargets) > 0 {
+			for _, res := range probeGroups(dataplane, siblingTargets) {
+				if res.Class != tunnel.FailOK {
+					verified = false
+					break
+				}
+			}
 		}
 	}
 	e.mu.Lock()

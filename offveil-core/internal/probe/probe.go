@@ -11,10 +11,10 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 )
 
@@ -344,53 +344,57 @@ func classifyTLSErr(err error) Class {
 
 	var op *net.OpError
 	if errors.As(err, &op) {
-		if op.Timeout() {
+		if neterr.IsTimeout(op) {
 			// SYN blackhole vs mid-handshake timeout: Op=="dial" → ip_drop.
 			if op.Op == "dial" {
 				return ClassIPDrop
 			}
 			return ClassTimeout
 		}
-		if errors.Is(op.Err, syscall.ECONNRESET) || errors.Is(op.Err, syscall.ECONNABORTED) {
+		if neterr.IsReset(op) {
 			if op.Op == "dial" {
 				return ClassIPDrop
 			}
 			return ClassDPIReset
 		}
-		if errors.Is(op.Err, syscall.ECONNREFUSED) || errors.Is(op.Err, syscall.ENETUNREACH) ||
-			errors.Is(op.Err, syscall.EHOSTUNREACH) {
+		if neterr.IsRefused(op) || neterr.IsUnreachable(op) {
 			return ClassIPDrop
 		}
-		msg := strings.ToLower(op.Err.Error())
-		if strings.Contains(msg, "forcibly closed") || strings.Contains(msg, "connection reset") {
-			if op.Op == "dial" {
+		if op.Err != nil {
+			msg := strings.ToLower(op.Err.Error())
+			if strings.Contains(msg, "forcibly closed") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "connection aborted") {
+				if op.Op == "dial" {
+					return ClassIPDrop
+				}
+				return ClassDPIReset
+			}
+			if strings.Contains(msg, "no route") || strings.Contains(msg, "network is unreachable") {
 				return ClassIPDrop
 			}
-			return ClassDPIReset
 		}
-		if strings.Contains(msg, "no route") || strings.Contains(msg, "network is unreachable") {
-			return ClassIPDrop
-		}
+	}
+
+	if neterr.IsReset(err) {
+		return ClassDPIReset
+	}
+	if neterr.IsRefused(err) || neterr.IsUnreachable(err) {
+		return ClassIPDrop
 	}
 
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "timed out"):
+	case neterr.IsTimeout(err) || strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "timed out"):
 		if strings.Contains(msg, "connectex") || strings.Contains(msg, "dial tcp") {
 			return ClassIPDrop
 		}
 		return ClassTimeout
-	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "forcibly closed"), strings.Contains(msg, "broken pipe"):
+	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "forcibly closed"), strings.Contains(msg, "connection aborted"), strings.Contains(msg, "broken pipe"):
 		return ClassDPIReset
 	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "no route"),
 		strings.Contains(msg, "network is unreachable"), strings.Contains(msg, "host is unreachable"):
 		return ClassIPDrop
 	}
 
-	var te interface{ Timeout() bool }
-	if errors.As(err, &te) && te.Timeout() {
-		return ClassTimeout
-	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		// Early close after ClientHello ≈ DPI RST (OONI / dpi-probe).
 		return ClassDPIReset

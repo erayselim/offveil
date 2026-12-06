@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/capture"
@@ -27,10 +28,35 @@ const (
 
 type ipv4OnlySetter interface{ SetIPv4Only(bool) }
 type quicDropSetter interface{ SetQUICDropSuffixes([]string) }
+type quicDropAllSetter interface{ SetQUICDropAll(bool, []string) }
+
+func (e *Engine) quicFilteredLocked() bool {
+	return e.classification != nil && e.classification.QUICFiltered
+}
+
+func (e *Engine) flushResolverCacheLocked() {
+	if e.flushDNS != nil {
+		e.flushDNS()
+	}
+}
+
+func (e *Engine) applyIPv4OnlyLocked(on bool) bool {
+	if e.dns == nil {
+		return false
+	}
+	setter, ok := e.dns.(ipv4OnlySetter)
+	if !ok {
+		return false
+	}
+	changed := e.dnsIPv4Only != on
+	e.dnsIPv4Only = on
+	setter.SetIPv4Only(on)
+	return changed
+}
 
 func (e *Engine) setIPv4OnlyLocked(on bool) {
-	if setter, ok := e.dns.(ipv4OnlySetter); ok {
-		setter.SetIPv4Only(on)
+	if e.applyIPv4OnlyLocked(on) {
+		e.flushResolverCacheLocked()
 	}
 }
 
@@ -48,15 +74,30 @@ func (e *Engine) canarySuffixesLocked() []string {
 	return out
 }
 
-func (e *Engine) syncDNSQUICDropLocked() {
-	setter, ok := e.dns.(quicDropSetter)
-	if !ok {
-		return
+func (e *Engine) quicDropExceptSuffixesLocked() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(list []string) {
+		for _, s := range list {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
 	}
-	if e.layer != layerSelective {
-		setter.SetQUICDropSuffixes(nil)
-		return
+	if e.rulesetSnap != nil {
+		add(e.rulesetSnap.Doc.ExcludeSuffixes())
 	}
+	for _, g := range e.groups {
+		if g.Path == tunnel.PathTunnel {
+			add(g.Suffixes)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e *Engine) desyncGroupSuffixesLocked() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, g := range e.groups {
@@ -70,7 +111,57 @@ func (e *Engine) syncDNSQUICDropLocked() {
 			}
 		}
 	}
-	setter.SetQUICDropSuffixes(out)
+	slices.Sort(out)
+	return out
+}
+
+func (e *Engine) applyDNSQUICDropLocked(active bool) bool {
+	if e.dns == nil {
+		return false
+	}
+	suffixSetter, hasSuffix := e.dns.(quicDropSetter)
+	allSetter, hasAll := e.dns.(quicDropAllSetter)
+	if !hasSuffix && !hasAll {
+		return false
+	}
+	var dropAll bool
+	var suffixes, except []string
+	if active {
+		if e.quicFilteredLocked() && hasAll {
+			dropAll = true
+			except = e.quicDropExceptSuffixesLocked()
+		} else {
+			suffixes = e.desyncGroupSuffixesLocked()
+		}
+	}
+	changed := e.dnsQUICDropAll != dropAll ||
+		!slices.Equal(e.dnsQUICDropSuffixes, suffixes) ||
+		!slices.Equal(e.dnsQUICDropExcept, except)
+	e.dnsQUICDropAll = dropAll
+	e.dnsQUICDropSuffixes = suffixes
+	e.dnsQUICDropExcept = except
+	if hasAll {
+		allSetter.SetQUICDropAll(dropAll, except)
+	}
+	if hasSuffix {
+		suffixSetter.SetQUICDropSuffixes(suffixes)
+	}
+	return changed
+}
+
+func (e *Engine) syncDNSQUICDropLocked() {
+	if e.applyDNSQUICDropLocked(e.layer == layerSelective) {
+		e.flushResolverCacheLocked()
+	}
+}
+
+// reapplyDNSPolicyLocked re-syncs IPv4-only and QUIC h3-stripping onto a
+// freshly restarted DNS stub and flushes cached OS records.
+func (e *Engine) reapplyDNSPolicyLocked() {
+	active := e.layer == layerSelective
+	e.applyIPv4OnlyLocked(active)
+	e.applyDNSQUICDropLocked(active)
+	e.flushResolverCacheLocked()
 }
 
 func (e *Engine) recordStartupFailuresLocked(err error) {
@@ -110,22 +201,23 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 		desCfg.BindInterface = capInfo.Egress.Name
 	}
 	publish("desync")
+	e.desyncConfig = &desCfg
+	fallback := false
 	des, err := e.startDesync(desCfg)
 	if err != nil || des == nil || !des.Info().Up {
 		if des != nil {
 			_ = des.Close()
 		}
-		if err == nil {
-			err = fmt.Errorf("helper not ready")
-		}
+		e.des, e.desyncInfo = nil, nil
 		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "unavailable", Reason: "startup"})
-		return fmt.Errorf("desync: %w", err)
+		fallback = true
+	} else {
+		desInfo := des.Info()
+		e.des, e.desyncInfo = des, &desInfo
 	}
-	desInfo := des.Info()
-	e.des, e.desyncConfig, e.desyncInfo = des, &desCfg, &desInfo
 
 	tunCfg := tunnel.DefaultConfig()
-	tunCfg.Selective, tunCfg.EnableTUN = true, true
+	tunCfg.Selective, tunCfg.EnableTUN, tunCfg.DesyncFallback = true, true, fallback
 	tunCfg.Context, tunCfg.Resolve = e.sessionContextLocked(), resolve
 	if e.job != nil {
 		tunCfg.AssignJob = e.job.Assign
@@ -135,10 +227,13 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	tunCfg.TUNInterface, tunCfg.TUNAddress = capture.AdapterName, capture.TunIPv4
 	tunCfg.Groups, tunCfg.GroupPaths = e.groupRoutesLocked(), e.groupPathsLocked()
 	tunCfg.QuicRejectSuffixes = e.canarySuffixesLocked()
+	tunCfg.QuicRejectAll = e.quicFilteredLocked()
 	if e.rulesetSnap != nil {
 		tunCfg.ExcludeSuffixes = e.rulesetSnap.Doc.ExcludeSuffixes()
 	}
-	tunCfg.DesyncSOCKS = des.SocksAddr()
+	if !fallback && des != nil {
+		tunCfg.DesyncSOCKS = des.SocksAddr()
+	}
 	if capInfo.Egress != nil {
 		tunCfg.EgressInterface = capInfo.Egress.Name
 	}
@@ -165,9 +260,24 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 			return nil
 		})
 	}
-	e.layer, e.layerReason = layerSelective, ""
-	e.setIPv4OnlyLocked(true)
-	e.syncDNSQUICDropLocked()
+	e.layer = layerSelective
+	if fallback {
+		e.desyncFallback = true
+		e.lastDesyncRetry = e.nowLocked()
+		e.layerReason = "desync_fallback"
+		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "tls_record_fragment_fallback", Reason: "startup"})
+	} else {
+		e.desyncFallback = false
+		e.lastDesyncRetry = time.Time{}
+		e.layerReason = ""
+	}
+	changed := e.applyIPv4OnlyLocked(true)
+	if e.applyDNSQUICDropLocked(true) {
+		changed = true
+	}
+	if changed {
+		e.flushResolverCacheLocked()
+	}
 	return nil
 }
 
@@ -237,9 +347,13 @@ func (e *Engine) stopLayer1Locked() {
 	e.tun, e.des = nil, nil
 	e.tunnelInfo, e.desyncInfo = nil, nil
 	e.tunnelConfig, e.desyncConfig = nil, nil
-	e.setIPv4OnlyLocked(false)
-	if setter, ok := e.dns.(quicDropSetter); ok {
-		setter.SetQUICDropSuffixes(nil)
+	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
+	changed := e.applyIPv4OnlyLocked(false)
+	if e.applyDNSQUICDropLocked(false) {
+		changed = true
+	}
+	if changed {
+		e.flushResolverCacheLocked()
 	}
 }
 

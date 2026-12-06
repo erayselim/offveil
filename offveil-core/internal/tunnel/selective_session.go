@@ -57,7 +57,7 @@ func startSelective(cfg Config) (Session, error) {
 	quicGroups := map[string]bool{}
 	for _, group := range cfg.Groups {
 		groups[group.ID] = true
-		if provider != ProviderDesync && groupHasQuicReject(group, cfg.QuicRejectSuffixes) {
+		if provider != ProviderDesync && (cfg.QuicRejectAll || groupHasQuicReject(group, cfg.QuicRejectSuffixes)) {
 			quicGroups[group.ID] = true
 		}
 		paths[group.ID] = PathDesync
@@ -106,6 +106,10 @@ func (s *selectiveSession) Info() Info {
 	defer s.mu.Unlock()
 	info := s.gw.Info()
 	info.Mode, info.Coverage = "selective", "ipv4_web_desync"
+	if s.cfg.DesyncFallback {
+		info.Coverage = "ipv4_tls_fragment"
+		info.DesyncFallback = true
+	}
 	info.Selective = true
 	info.Up = info.Up && !s.closed
 	info.Healthy = info.Up
@@ -116,6 +120,7 @@ func (s *selectiveSession) Info() Info {
 	}
 	if s.cfg.WARPProfile != nil && info.TunnelAvailable {
 		info.WARPEndpoint = s.cfg.WARPProfile.EndpointIPv4
+		info.WARPNoise = s.cfg.WARPProfile.Noise
 	}
 	if !info.Up {
 		info.StderrClass = s.gw.stderrClass()

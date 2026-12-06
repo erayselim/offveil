@@ -24,8 +24,8 @@ test("healthy layers are protected", () => {
   assert.equal(connectionState(selective({ network: { mode: "dns_only", coverage: "dns", healthy: true } })), "protected");
 });
 
-test("DNS-only fallback and an unreachable group are limited, not broken", () => {
-  for (const reason of ["dns_only_fallback", "group_unreachable"]) {
+test("DNS-only fallback, desync fallback and an unreachable group are limited, not broken", () => {
+  for (const reason of ["dns_only_fallback", "desync_fallback", "group_unreachable"]) {
     const status = selective({ network: { mode: "fallback", coverage: "dns", healthy: false, reason } });
     assert.equal(isLimitedStatus(status), true);
     assert.equal(isBrokenStatus(status), false);

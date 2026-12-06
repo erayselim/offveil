@@ -21,11 +21,17 @@ const autoTriggers = "torst,ssl_err"
 // advance to the next strategy group.
 const autoModePostResp = "1"
 
+// defaultCacheTTL caps ByeDPI's per-IP strategy cache to 5 minutes instead of
+// its 28-hour default (100800s), preventing transient resets on shared CDN IPs
+// from sticking to a fallback group.
+const defaultCacheTTL = "300"
+
 // globalFlags are ByeDPI options that apply to the whole process, not a group.
 var globalFlags = map[string]bool{
 	"--no-domain": false, "-N": false,
 	"--timeout": true, "-T": true,
 	"--auto-mode": true, "-L": true,
+	"--cache-ttl": true, "-u": true,
 }
 
 // PassThroughFirst inserts an empty first group. Detection relies on ByeDPI's
@@ -56,6 +62,9 @@ func PassThroughFirst(s Strategy) Strategy {
 	if !hasFlag(globals, "--auto-mode", "-L") {
 		globals = append(globals, "--auto-mode", autoModePostResp)
 	}
+	if !hasFlag(globals, "--cache-ttl", "-u") {
+		globals = append(globals, "--cache-ttl", defaultCacheTTL)
+	}
 	args := append(append(globals, "--auto", autoTriggers), groups...)
 	return Strategy{ID: s.ID + PassThroughSuffix, Args: args, Note: "pass-through first; " + s.Note}
 }
@@ -70,6 +79,10 @@ func StripPassThrough(s Strategy) Strategy {
 	strippedAuto := false
 	for i := 0; i < len(s.Args); i++ {
 		if !strippedAuto && s.Args[i] == "--auto-mode" && i+1 < len(s.Args) && s.Args[i+1] == autoModePostResp {
+			i++
+			continue
+		}
+		if !strippedAuto && s.Args[i] == "--cache-ttl" && i+1 < len(s.Args) && s.Args[i+1] == defaultCacheTTL {
 			i++
 			continue
 		}
@@ -106,6 +119,7 @@ var strategyFlags = map[string]bool{
 	"--tlsminor": true, "-m": true,
 	"--auto": true, "-A": true,
 	"--auto-mode": true, "-L": true,
+	"--cache-ttl": true, "-u": true,
 	"--proto": true, "-K": true,
 	"--pf": true, "-V": true,
 	"--round": true, "-R": true,
@@ -168,7 +182,7 @@ func FromSpec(id string, args []string) (Strategy, error) {
 		return Strategy{}, fmt.Errorf("%s: %w", id, err)
 	}
 	prefix := []string{"--no-domain"}
-	if runtime.GOOS != "darwin" && !hasFlag(args, "--timeout", "-T") {
+	if !hasFlag(args, "--timeout", "-T") {
 		prefix = append(prefix, "--timeout", "3")
 	}
 	return Strategy{ID: id, Args: append(prefix, args...), Note: "signed ruleset candidate"}, nil

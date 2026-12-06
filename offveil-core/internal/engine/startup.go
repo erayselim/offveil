@@ -14,7 +14,6 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
-	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/policy"
 	"github.com/erayselim/offveil/offveil-core/internal/proc"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -42,14 +41,16 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.lastError = nil
 	e.lastProbe = nil
 	e.failureKey = ""
-	e.recoveryAttempts = make(map[string]int)
-	e.lastRecovery, e.lastPathCheck = time.Time{}, time.Time{}
+	e.resetRecoveryLocked()
+	e.lastPathCheck = time.Time{}
 	e.desyncScan, e.tunnelFallback = nil, nil
 	e.dnsConfig, e.desyncConfig, e.tunnelConfig = nil, nil, nil
 	e.captureInfo, e.dnsInfo, e.desyncInfo, e.tunnelInfo = nil, nil, nil, nil
 	e.networkFailures, e.lastTransportRetry = 0, time.Time{}
 	e.networkCheck = nil
 	e.layer, e.layerReason, e.layerRetries, e.layerCleanup = "", "", 0, false
+	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
+	e.dnsIPv4Only, e.dnsQUICDropAll, e.dnsQUICDropSuffixes, e.dnsQUICDropExcept = false, false, nil, nil
 	e.classification, e.lastClassify, e.reclassify = nil, time.Time{}, false
 	e.groupWork, e.monitorRound, e.tunnelTrials, e.attachTook = false, 0, nil, ""
 	e.lastRebuildFail = time.Time{}
@@ -170,10 +171,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	dnsInfo := dnsSession.Info()
 	e.dnsInfo = &dnsInfo
 	publish("network")
-	lookup := e.lookupNet
-	if lookup == nil {
-		lookup = netinfo.Lookup
-	}
+	lookup := e.networkLookupLocked(false)
 	nctx, cancel := context.WithTimeout(e.sessionContextLocked(), 4*time.Second)
 	identity := lookup(nctx)
 	cancel()
@@ -193,7 +191,9 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	if capInfo.Egress != nil {
 		egress = capInfo.Egress.Name
 	}
-	e.directProbe = newDirectProbe(egress, e.resolveLocked())
+	resolve := e.resolveLocked()
+	e.directProbe = newDirectProbe(egress, resolve)
+	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
 	e.classifyNowLocked()
 
 	if e.classification.DPI == DPINone {
@@ -225,7 +225,7 @@ func (e *Engine) classifyNowLocked() {
 	if classify == nil {
 		classify = classifyNetwork
 	}
-	result := classify(e.sessionContextLocked(), e.directProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
+	result := classify(e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
 	e.applyClassificationLocked(result)
 }
 
@@ -246,5 +246,8 @@ func (e *Engine) applyClassificationLocked(result Classification) {
 			g.Checked, g.Class, g.CheckedAt = true, check.Class, result.CheckedAt
 			g.OK = check.Class == string(tunnel.FailOK)
 		}
+	}
+	if e.layer == layerSelective {
+		e.syncDNSQUICDropLocked()
 	}
 }

@@ -92,17 +92,20 @@ explains it:
 | --- | --- | --- |
 | (none) | Açık | All layers up, persistent canaries open |
 | `dns_only_fallback` | Sınırlı koruma | Filtering measured, TCP layer could not start; DNS still on |
+| `desync_fallback` | Sınırlı koruma | Local ByeDPI helper unavailable; gateway uses built-in `tls_record_fragment` and retries helper periodically |
 | `group_unreachable` | Sınırlı koruma | A persistent group opens on no path |
 | `offline` | Bağlantı yok | Neutral controls fail on the physical interface too |
 | `recovering` | Yeniden bağlanıyor | A required component is restarting (`transition=transport_recovery`) |
 | `dns_unavailable`, `component_unavailable` | Bozuldu | Broken; `last_error` is set |
 
 `network.mode` is `dns_only` (no filtering measured, no TUN), `selective` (TUN
-and helper) or `fallback`. `layers.tunnel` is `off`, `ready` (a tunnel exists
-in the gateway) or `up` (a group uses it). `groups[].path` is `desync`,
-`tunnel` or `direct` (DNS-only modes). Group IDs and labels come from the signed
-ruleset. The 1.0.4 beta `remote`/`local` modes and `remote_transport_unavailable`
-reason are still understood by the UI for mixed-version installs.
+and helper, or built-in `tls_record_fragment` fallback) or `fallback`. `layers.tcp`
+is `off`, `up`, `fallback`, `failed` or `down`. `layers.tunnel` is `off`, `ready`
+(a tunnel exists in the gateway) or `up` (a group uses it). `groups[].path` is
+`desync`, `tunnel` or `direct` (DNS-only modes). Group IDs and labels come from
+the signed ruleset. The 1.0.4 beta `remote`/`local` modes and
+`remote_transport_unavailable` reason are still understood by the UI for
+mixed-version installs.
 
 The optional `transition` field identifies automatic `network_heal` or
 `transport_recovery`. A full-stack heal can temporarily have `state=stopped`
@@ -150,19 +153,24 @@ DNS-only sessions re-measure every five minutes and after a network change.
 
 The TCP layer captures public IPv4 only. IPv4 TCP 80/443 and canary-group TCP
 go to the local helper, whose first group leaves connections untouched; with
-`--auto-mode 1` (`post_resp`), ByeDPI applies the strategy after a reset,
-timeout or missing ServerHello (including post-ServerHello resets) and caches
-the destination. General UDP and QUIC stay direct; QUIC is dropped for
+`--auto-mode 1` (`post_resp`) and `--cache-ttl 300`, ByeDPI applies the strategy
+after a reset, timeout or missing ServerHello (including post-ServerHello
+resets) and caches the destination for 5 minutes so shared CDN IPs do not stay
+pinned to a fallback group. General UDP and QUIC stay direct; QUIC is dropped for
 desync-only canary groups (and `h3` ALPN stripped in DNS) so clients use TCP,
 while tunneled groups carry their own UDP and QUIC. Exclusions (game stores, OS
 updates, banks, government sites) always go direct.
 
 Canary groups are probed through the gateway every 30 s across all `probe_hosts`
 and any configured `tls12_hosts` pinned to TLS 1.2 (crisis groups every fifth
-round). Two failed rounds start a strategy scan aimed at that group's required
-hosts (including TLS 1.2); a candidate must open them without breaking the
-controls and is verified on the real helper and gateway before it is kept. If no
-strategy works, that group alone moves to the tunnel. The tunnel is prepared off
+round). Two failed rounds start a direct strategy scan (without the pass-through
+wrapper, prioritizing TTL-independent `tlsrec` and signed ruleset candidates)
+aimed at that group's required hosts (including TLS 1.2) plus the first probe
+host of any other canary group currently healthy on desync. A candidate must
+open them without breaking the controls and is verified live with the
+pass-through wrapper on the real helper and gateway before it is kept. If no
+single strategy opens all healthy desync groups together, the active strategy
+stays untouched and only the failing group moves to the tunnel. The tunnel is prepared off
 the lifecycle lock: WARP registration over the physical interface, then endpoint
 preflight across documented hosts and UDP ports. Group paths switch at runtime
 through sing-box selectors (`tcp`, `udp`, and `quic`) over a loopback API with a

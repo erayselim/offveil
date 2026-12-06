@@ -36,7 +36,7 @@ func fakeNet(context.Context) netinfo.Info {
 }
 
 func classifier(dpi string) engine.ClassifyFunc {
-	return func(context.Context, engine.DirectProbe, []string, []ruleset.CanaryGroup) engine.Classification {
+	return func(context.Context, engine.DirectProbe, engine.DirectProbe, []string, []ruleset.CanaryGroup) engine.Classification {
 		return engine.Classification{DPI: dpi, CheckedAt: "2026-10-27T00:00:00Z"}
 	}
 }
@@ -67,7 +67,7 @@ func newTestEngine(t *testing.T) *engine.Engine {
 			return "", nil, nil, errors.New("no tunnel in unit tests")
 		}).
 		WithAdapterCleanup(nil).WithSnapshot(nil).WithForcedLayer(func() bool { return false }).
-		WithProbe(fakeDiagnosticProbe).WithNetInfo(fakeNet)
+		WithFlushDNS(nil).WithProbe(fakeDiagnosticProbe).WithNetInfo(fakeNet)
 	t.Cleanup(func() { _, _ = eng.Stop() })
 	return eng
 }
@@ -275,14 +275,19 @@ func TestGatewayFailureKeepsDNSProtection(t *testing.T) {
 	}
 }
 
-func TestHelperFailureKeepsDNSProtection(t *testing.T) {
+func TestHelperFailureUsesTLSRecordFragmentFallback(t *testing.T) {
 	gateways := 0
+	var gotFallback bool
 	eng := newTestEngine(t).
 		WithDesyncStart(func(desync.Config) (desync.Session, error) { return nil, errors.New("helper unavailable") }).
-		WithTunnelStart(func(tunnel.Config) (tunnel.Session, error) { gateways++; return gatewaySession(), nil })
+		WithTunnelStart(func(cfg tunnel.Config) (tunnel.Session, error) {
+			gateways++
+			gotFallback = cfg.DesyncFallback
+			return gatewaySession(), nil
+		})
 	st, rpcErr := eng.Start("auto")
-	if rpcErr != nil || !st.Protection || gateways != 0 || networkOf(t, st).Reason != engine.ReasonDNSOnly {
-		t.Fatalf("helper failure: status=%+v error=%v gateways=%d", st, rpcErr, gateways)
+	if rpcErr != nil || !st.Protection || gateways != 1 || !gotFallback || st.Summary != "Sınırlı koruma" || networkOf(t, st).Reason != engine.ReasonDesyncFallback {
+		t.Fatalf("helper failure: status=%+v error=%v gateways=%d fallback=%v", st, rpcErr, gateways, gotFallback)
 	}
 }
 

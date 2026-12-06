@@ -124,6 +124,11 @@ func (s *session) SetIPv4Only(on bool) { s.stub.SetIPv4Only(on) }
 // SetQUICDropSuffixes changes which suffixes strip h3 from HTTPS/SVCB answers.
 func (s *session) SetQUICDropSuffixes(suffixes []string) { s.stub.SetQUICDropSuffixes(suffixes) }
 
+// SetQUICDropAll strips h3 from all HTTPS/SVCB answers except listed suffixes.
+func (s *session) SetQUICDropAll(on bool, exceptSuffixes []string) {
+	s.stub.SetQUICDropAll(on, exceptSuffixes)
+}
+
 func (s *session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,7 +186,9 @@ type FakeSession struct {
 	client           *DoHClient
 	closed           atomic.Bool
 	ipv4Only         atomic.Bool
+	quicDropAll      atomic.Bool
 	quicDropSuffixes atomic.Pointer[[]string]
+	quicDropExcept   atomic.Pointer[[]string]
 }
 
 // NewFakeSession returns a no-op DNS session.
@@ -219,6 +226,29 @@ func (f *FakeSession) SetQUICDropSuffixes(suffixes []string) {
 // QUICDropSuffixes reports the last requested h3-strip suffix list.
 func (f *FakeSession) QUICDropSuffixes() []string {
 	ptr := f.quicDropSuffixes.Load()
+	if ptr == nil {
+		return nil
+	}
+	return append([]string(nil), (*ptr)...)
+}
+
+// SetQUICDropAll records the requested general h3-strip policy for assertions.
+func (f *FakeSession) SetQUICDropAll(on bool, exceptSuffixes []string) {
+	f.quicDropAll.Store(on)
+	if !on || len(exceptSuffixes) == 0 {
+		f.quicDropExcept.Store(nil)
+		return
+	}
+	cp := append([]string(nil), exceptSuffixes...)
+	f.quicDropExcept.Store(&cp)
+}
+
+// QUICDropAll reports whether general h3 stripping is enabled.
+func (f *FakeSession) QUICDropAll() bool { return f.quicDropAll.Load() }
+
+// QUICDropExcept reports the suffix exemptions for general h3 stripping.
+func (f *FakeSession) QUICDropExcept() []string {
+	ptr := f.quicDropExcept.Load()
 	if ptr == nil {
 		return nil
 	}

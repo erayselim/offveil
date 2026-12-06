@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/desync"
+	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 )
 
 type hostTrialSession struct {
@@ -358,5 +359,116 @@ func TestScanRequiresTLS12WhenConfigured(t *testing.T) {
 	})
 	if !res.OK || res.Strategy.ID != "tls12-ok" || len(res.Tried) != 2 {
 		t.Fatalf("TLS 1.2 requirement not enforced: %+v", res)
+	}
+}
+
+func TestScanTestsCandidatesDirectlyWithoutPassThroughWrapper(t *testing.T) {
+	wrapped := desync.PassThroughFirst(desync.Strategy{
+		ID:   "byedpi:split2-tlsrec",
+		Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--tlsrec", "1+s"},
+	})
+	var seen []desync.Strategy
+	res := desync.Scan(context.Background(), desync.ScanConfig{
+		Host:        "canary.example.test",
+		Concurrency: 1,
+		Candidates:  []desync.Strategy{wrapped},
+		Start: func(cfg desync.Config) (desync.Session, error) {
+			seen = append(seen, cfg.Strategy)
+			return &hostTrialSession{
+				FakeSession: desync.NewFakeSession(desync.Info{StrategyID: cfg.Strategy.ID}),
+				check: func(host string) desync.FailSignal {
+					return desync.FailSignal{Target: host, Class: desync.FailOK}
+				},
+			}, nil
+		},
+	})
+	if !res.OK || len(seen) != 1 {
+		t.Fatalf("expected direct trial success: res=%+v seen=%+v", res, seen)
+	}
+	if desync.IsPassThrough(seen[0]) || desync.IsPassThrough(res.Strategy) {
+		t.Fatalf("scan must test and return bare candidate without +pass: trial=%+v winner=%+v", seen[0], res.Strategy)
+	}
+	for _, arg := range seen[0].Args {
+		if arg == "--auto" || arg == "--auto-mode" {
+			t.Fatalf("pass-through wrapper leaked into trial args: %v", seen[0].Args)
+		}
+	}
+}
+
+func TestScanDefaultConcurrencyIsThree(t *testing.T) {
+	var active, peak atomic.Int32
+	ready := make(chan struct{})
+	res := desync.Scan(context.Background(), desync.ScanConfig{
+		Host:        "canary.example.test",
+		Timeout:     2 * time.Second,
+		PerStrategy: time.Second,
+		Candidates: []desync.Strategy{
+			{ID: "c1", Args: []string{"--split", "1"}},
+			{ID: "c2", Args: []string{"--split", "2"}},
+			{ID: "c3", Args: []string{"--tlsrec", "1+s"}},
+		},
+		Start: func(cfg desync.Config) (desync.Session, error) {
+			return &hostTrialSession{
+				FakeSession: desync.NewFakeSession(desync.Info{StrategyID: cfg.Strategy.ID}),
+				check: func(host string) desync.FailSignal {
+					n := active.Add(1)
+					for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+					}
+					if n == 3 {
+						close(ready)
+					}
+					defer active.Add(-1)
+					select {
+					case <-ready:
+					case <-cfg.Context.Done():
+						return desync.FailSignal{Target: host, Class: desync.FailTimeout}
+					}
+					if cfg.Strategy.ID == "c3" {
+						return desync.FailSignal{Target: host, Class: desync.FailOK}
+					}
+					return desync.FailSignal{Target: host, Class: desync.FailReset}
+				},
+			}, nil
+		},
+	})
+	if !res.OK || res.Strategy.ID != "c3" || peak.Load() != 3 {
+		t.Fatalf("expected default concurrency 3 and c3 winner, got res=%+v peak=%d", res, peak.Load())
+	}
+}
+
+func TestPrioritizeCandidatesOrdersTLSRecAndRulesetBeforeFallbacks(t *testing.T) {
+	bundled, errs := desync.CandidatesFrom(ruleset.MustLoadEmbedded().Doc.Strategies)
+	if len(errs) > 0 {
+		t.Fatalf("bundled ruleset candidates invalid: %v", errs)
+	}
+	ordered := desync.PrioritizeCandidates(bundled, desync.NativeScanCandidates())
+	if len(ordered) == 0 || ordered[0].ID != "byedpi:split-tlsrec-mid" {
+		t.Fatalf("expected ruleset tlsrec first, got %+v", ordered)
+	}
+	idx := map[string]int{}
+	for i, s := range ordered {
+		idx[s.ID] = i
+	}
+	// Built-in TTL-independent tlsrec variants follow ruleset tlsrec.
+	for _, id := range []string{"byedpi:split2-tlsrec", "byedpi:split2-tlsrec-mid", "byedpi:tlsrec-sni", "byedpi:tlsrec-sni-mid"} {
+		pos, ok := idx[id]
+		if !ok || pos == 0 || pos > 6 {
+			t.Fatalf("expected built-in tlsrec %s near the front, pos=%d ok=%v", id, pos, ok)
+		}
+	}
+	// Every signed ruleset candidate must precede non-tlsrec built-in fallbacks
+	// and fit within the 5-wave (15-candidate) default scan window.
+	fallbackPos := idx[desync.NativeSafeStrategy().ID]
+	for _, s := range bundled {
+		pos, ok := idx[s.ID]
+		if !ok {
+			t.Fatalf("ruleset candidate %s missing", s.ID)
+		}
+		if pos >= fallbackPos {
+			t.Fatalf("ruleset candidate %s (pos %d) placed after built-in fallback (pos %d)", s.ID, pos, fallbackPos)
+		}
+		if pos >= 15 {
+			t.Fatalf("ruleset candidate %s at pos %d risks missing the 32s scan budget", s.ID, pos)
+		}
 	}
 }

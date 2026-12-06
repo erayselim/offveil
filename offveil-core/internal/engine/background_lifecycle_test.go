@@ -29,9 +29,9 @@ func activeBackgroundEngine(t *testing.T) *Engine {
 	e.policy.ObserveNetwork(netinfo.Info{ASN: "9121", Fingerprint: "network-a"})
 	e.networkFingerprint = "network-a"
 	e.layer = layerSelective
-	e.recoveryAttempts = map[string]int{}
-	e.closeOrphan, e.takeSnapshot = nil, nil
-	e.classify = func(context.Context, DirectProbe, []string, []ruleset.CanaryGroup) Classification {
+	e.recovery = map[string]*componentRecovery{}
+	e.closeOrphan, e.takeSnapshot, e.flushDNS = nil, nil, nil
+	e.classify = func(context.Context, DirectProbe, DirectProbe, []string, []ruleset.CanaryGroup) Classification {
 		return Classification{DPI: DPIPresent}
 	}
 	e.cap = capture.NewFakeSession(capture.Info{})
@@ -162,7 +162,11 @@ func TestGatewayExitIsReconnectingUntilRecoveryIsExhausted(t *testing.T) {
 		t.Fatalf("a recoverable exit must read as reconnecting: %+v", st)
 	}
 	e.mu.Lock()
-	e.recoveryAttempts["tunnel"] = recoveryBudget
+	stRec := e.recoveryStateLocked("tunnel")
+	now := time.Now()
+	for range recoveryBudget {
+		stRec.attempts = append(stRec.attempts, now)
+	}
 	e.mu.Unlock()
 	st = e.Status()
 	if st.State != StateDegraded || st.Health != "degraded" || st.LastError == nil || st.Summary != "Bozuldu" {

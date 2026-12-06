@@ -41,6 +41,9 @@ type WARPProfile struct {
 	EndpointIPv4  string
 	ClientID      string
 	Reserved      [3]byte
+	// Noise enables the local pre-handshake UDP noise relay before WireGuard
+	// Handshake Initiation packets.
+	Noise bool
 }
 
 type warpRegResponse struct {

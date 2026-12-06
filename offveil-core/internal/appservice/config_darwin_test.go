@@ -2,7 +2,10 @@
 
 package appservice
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDarwinConfigDemandStart(t *testing.T) {
 	cfg := Config()
@@ -20,6 +23,9 @@ func TestDarwinConfigDemandStart(t *testing.T) {
 	}
 	if v, _ := cfg.Option["UserService"].(bool); v {
 		t.Fatal("UserService must be false")
+	}
+	if tmpl, _ := cfg.Option["LaunchdConfig"].(string); !strings.Contains(tmpl, "<key>SoftResourceLimits</key>") || !strings.Contains(tmpl, "<key>HardResourceLimits</key>") {
+		t.Fatal("Darwin Config must include LaunchdConfig resource limits")
 	}
 	if _, ok := cfg.Option["StartType"]; ok {
 		t.Fatal("Darwin Config must not set Windows StartType")

@@ -219,12 +219,6 @@ func setDNSArgs(service string, servers []string) []string {
 	return append([]string{"-setdnsservers", service}, servers...)
 }
 
-func getDNSArgs(service string) []string {
-	return []string{"-getdnsservers", service}
-}
-
-func listOrderArgs() []string { return []string{"-listnetworkserviceorder"} }
-
 func listAllArgs() []string { return []string{"-listallnetworkservices"} }
 
 func flushResolverArgs() []string { return []string{"-HUP", "mDNSResponder"} }

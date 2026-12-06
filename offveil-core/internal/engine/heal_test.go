@@ -3,6 +3,7 @@ package engine_test
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -147,5 +148,142 @@ func TestSameInterfaceNetworkChangeKeepsGateway(t *testing.T) {
 	}
 	if heal := st.Heal.(*engine.HealInfo); heal.Count != 1 {
 		t.Fatalf("heal count: %+v", heal)
+	}
+}
+
+func TestPowerResumeSkipsHealWhenHealthy(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	gateways, helpers := 0, 0
+	eng := newTestEngine(t).
+		WithNetInfo(func(context.Context) netinfo.Info {
+			return netinfo.Info{ASN: "64512", Fingerprint: "fp-same"}
+		}).
+		WithTunnelStart(func(tunnel.Config) (tunnel.Session, error) {
+			gateways++
+			return gatewaySession(), nil
+		}).
+		WithDesyncStart(func(desync.Config) (desync.Session, error) {
+			helpers++
+			return desync.NewFakeSession(desync.Info{}), nil
+		}).
+		WithSnapshot(func() (*capture.Snapshot, error) {
+			return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "Ethernet", IPv4: "192.0.2.10"}}, nil
+		})
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+
+	eng.SelfHeal("power_resume")
+	st := eng.Status()
+	if gateways != 1 || helpers != 1 || !st.Protection {
+		t.Fatalf("dark wake triggered unnecessary heal: gateways=%d helpers=%d status=%+v", gateways, helpers, st)
+	}
+	if heal := st.Heal.(*engine.HealInfo); heal.Count != 0 {
+		t.Fatalf("expected heal count 0 after healthy power_resume, got %+v", heal)
+	}
+}
+
+func TestPowerResumeHealsWhenControlProbeFails(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	gateways := 0
+	eng := newTestEngine(t).
+		WithNetInfo(func(context.Context) netinfo.Info {
+			return netinfo.Info{ASN: "64512", Fingerprint: "fp-same"}
+		}).
+		WithTunnelStart(func(tunnel.Config) (tunnel.Session, error) {
+			gateways++
+			return gatewaySession().WithProbe(func(string, string) tunnel.FailClass {
+				return tunnel.FailTimeout
+			}), nil
+		}).
+		WithSnapshot(func() (*capture.Snapshot, error) {
+			return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "Ethernet", IPv4: "192.0.2.10"}}, nil
+		})
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+
+	eng.SelfHeal("power_resume")
+	st := eng.Status()
+	if !st.Protection {
+		t.Fatalf("expected protection after heal: %+v", st)
+	}
+	if heal := st.Heal.(*engine.HealInfo); heal.Count != 1 || heal.LastReason != "power_resume" {
+		t.Fatalf("failed control probe should not skip power_resume heal: %+v", heal)
+	}
+}
+
+func TestPowerResumeHealsWhenEgressIPChanges(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	var currentIP atomic.Value
+	currentIP.Store("192.0.2.10")
+	helpers := 0
+	var connIPs []string
+	eng := newTestEngine(t).
+		WithNetInfo(func(context.Context) netinfo.Info {
+			return netinfo.Info{ASN: "64512", Fingerprint: "fp-same"}
+		}).
+		WithDesyncStart(func(cfg desync.Config) (desync.Session, error) {
+			helpers++
+			connIPs = append(connIPs, cfg.ConnIP)
+			return desync.NewFakeSession(desync.Info{}), nil
+		}).
+		WithSnapshot(func() (*capture.Snapshot, error) {
+			return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "Ethernet", IPv4: currentIP.Load().(string)}}, nil
+		})
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+
+	currentIP.Store("192.0.2.99")
+	eng.SelfHeal("power_resume")
+	st := eng.Status()
+	if helpers != 2 || len(connIPs) != 2 || connIPs[1] != "192.0.2.99" || !st.Protection {
+		t.Fatalf("egress IP change after wake did not rebind helper: helpers=%d ips=%v status=%+v", helpers, connIPs, st)
+	}
+	if heal := st.Heal.(*engine.HealInfo); heal.Count != 1 {
+		t.Fatalf("expected heal count 1, got %+v", heal)
+	}
+}
+
+func TestSoftRebindDesyncFailureFallsBackToFullRebuild(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	var fp atomic.Value
+	fp.Store("fp-aaaa")
+	gateways, helpers := 0, 0
+	eng := newTestEngine(t).
+		WithNetInfo(func(context.Context) netinfo.Info {
+			return netinfo.Info{ASN: "64512", Fingerprint: fp.Load().(string)}
+		}).
+		WithTunnelStart(func(tunnel.Config) (tunnel.Session, error) {
+			gateways++
+			return gatewaySession(), nil
+		}).
+		WithDesyncStart(func(cfg desync.Config) (desync.Session, error) {
+			helpers++
+			if helpers == 2 {
+				return nil, errors.New("transient rebind failure")
+			}
+			return desync.NewFakeSession(desync.Info{}), nil
+		}).
+		WithSnapshot(func() (*capture.Snapshot, error) {
+			return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "Ethernet", IPv4: "192.0.2.77"}}, nil
+		})
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+
+	fp.Store("fp-bbbb")
+	eng.SelfHeal("network_change")
+	st := eng.Status()
+	if gateways != 2 || helpers != 3 || !st.Protection || st.State != engine.StateActive {
+		t.Fatalf("failed soft rebind must fall back to full rebuild: gateways=%d helpers=%d status=%+v", gateways, helpers, st)
+	}
+	desInfo, ok := st.Desync.(*desync.Info)
+	if !ok || !desInfo.Up {
+		t.Fatalf("desync must be up after fallback rebuild: %+v", st.Desync)
+	}
+	if heal := st.Heal.(*engine.HealInfo); heal.Count != 1 {
+		t.Fatalf("expected heal count 1, got %+v", heal)
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"github.com/erayselim/offveil/offveil-core/internal/capture"
 	"github.com/erayselim/offveil/offveil-core/internal/cleanup"
+	"github.com/erayselim/offveil/offveil-core/internal/desync"
+	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/repair"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -93,5 +95,48 @@ func TestStopDuringHealRestartGapCancelsRestart(t *testing.T) {
 	}
 	if st := e.Status(); st.Transition != "" || st.Protection {
 		t.Fatalf("explicit stop retained automatic reconnection: %+v", st)
+	}
+}
+
+func TestSoftRebindReturnsFalseWhenDesyncRestartFails(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	e := activeBackgroundEngine(t)
+	e.dns = offdns.NewFakeSession(offdns.Info{})
+	e.des = desync.NewFakeSession(desync.Info{Up: true})
+	e.desyncConfig = &desync.Config{ListenIP: "127.0.0.1", ListenPort: 18080}
+	e.captureInfo = &capture.Info{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.10"}}
+	e.takeSnapshot = func() (*capture.Snapshot, error) {
+		return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.20"}}, nil
+	}
+	e.startDesync = func(desync.Config) (desync.Session, error) {
+		return nil, errors.New("bind failed")
+	}
+
+	e.mu.Lock()
+	ok := e.softRebindLocked("network_change", "network-b")
+	desNil := e.des == nil
+	count := e.healCount
+	e.mu.Unlock()
+	if ok || !desNil || count != 0 {
+		t.Fatalf("expected softRebindLocked=false with nil des and healCount=0, got ok=%v desNil=%v count=%d", ok, desNil, count)
+	}
+}
+
+func TestPowerResumeHealthyRejectsStoppedComponent(t *testing.T) {
+	e := activeBackgroundEngine(t)
+	e.dns = offdns.NewFakeSession(offdns.Info{})
+	e.des = desync.NewFakeSession(desync.Info{Up: true})
+	e.captureInfo = &capture.Info{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.10"}}
+	e.takeSnapshot = func() (*capture.Snapshot, error) {
+		return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.10"}}, nil
+	}
+
+	if !e.powerResumeHealthy(context.Background(), e.lifecycleGeneration, e.sessionGeneration, "network-a") {
+		t.Fatal("expected healthy power resume when all components and probes are up")
+	}
+
+	_ = e.des.Close()
+	if e.powerResumeHealthy(context.Background(), e.lifecycleGeneration, e.sessionGeneration, "network-a") {
+		t.Fatal("stopped desync component must not be treated as healthy on power_resume")
 	}
 }

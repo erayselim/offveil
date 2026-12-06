@@ -10,7 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const watchInterval = 2 * time.Second
+const (
+	watchInterval  = 2 * time.Second
+	resumeDebounce = 10 * time.Second
+)
 
 func watch(ctx context.Context, onResume func()) {
 	if onResume == nil {
@@ -20,6 +23,7 @@ func watch(ctx context.Context, onResume func()) {
 	slog.Info("power: sleep/wake watch registered")
 	lastWake := readWakeTime()
 	lastTick := time.Now()
+	var lastFired time.Time
 	ticker := time.NewTicker(watchInterval)
 	defer ticker.Stop()
 	for {
@@ -31,9 +35,10 @@ func watch(ctx context.Context, onResume func()) {
 			fire := NewerWake(lastWake, wake) || SleptThrough(lastTick, now, watchInterval)
 			lastWake = wake
 			lastTick = now
-			if !fire {
+			if !fire || !ShouldResume(lastFired, now, resumeDebounce) {
 				continue
 			}
+			lastFired = now
 			slog.Info("power: system resume")
 			go onResume()
 		}

@@ -21,7 +21,12 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 	}
 	e.statusLocked()
 	component, _, pid, exit := e.failedComponentLocked()
+	e.observeRecoveryHealthLocked(now, component)
 	if component == "" {
+		if e.shouldRetryDesyncFromFallbackLocked(now) {
+			e.retryDesyncFromFallbackLocked(generation, now)
+			return
+		}
 		e.mu.Unlock()
 		return
 	}
@@ -30,28 +35,37 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 		e.failureKey = key
 		e.recordFailureLocked(diag.Failure{Component: component, Event: "unavailable", Exit: exit})
 	}
-	if e.recoveryAttempts == nil {
-		e.recoveryAttempts = make(map[string]int)
-	}
-	attempt := e.recoveryAttempts[component]
-	if attempt >= recoveryBudget {
-		if attempt == recoveryBudget {
-			e.recordFailureLocked(diag.Failure{Component: component, Event: "recovery_exhausted", Attempt: attempt})
-			e.recoveryAttempts[component]++
+	st := e.recoveryStateLocked(component)
+	e.pruneRecoveryLocked(st, now)
+	st.healthySince = time.Time{}
+	if e.recoveryExhaustedAtLocked(component, now) {
+		if !st.exhaustedLogged {
+			if component == "desync" && e.activateDesyncFallbackLocked(now, "recovery_exhausted", len(st.attempts)) {
+				e.publishOperationLocked("")
+				e.mu.Unlock()
+				return
+			}
+			e.recordFailureLocked(diag.Failure{Component: component, Event: "recovery_exhausted", Attempt: len(st.attempts)})
+			st.exhaustedLogged = true
 		}
+		e.refreshNetworkStatusLocked()
 		e.mu.Unlock()
 		return
 	}
-	if !e.lastRecovery.IsZero() && now.Sub(e.lastRecovery) < recoveryCooldown {
-		e.mu.Unlock()
-		return
+	if len(st.attempts) > 0 {
+		last := st.attempts[len(st.attempts)-1]
+		if now.Sub(last) < recoveryBackoff(len(st.attempts)) {
+			e.mu.Unlock()
+			return
+		}
 	}
 	if component == "desync" && (e.desyncConfig == nil || e.startDesync == nil) || component == "tunnel" && (e.tunnelConfig == nil || e.startTunnel == nil) || component == "dns" && (e.dnsConfig == nil || e.startDNS == nil) {
 		e.mu.Unlock()
 		return
 	}
-	e.recoveryAttempts[component]++
-	e.lastRecovery, e.strategySwitching = now, true
+	st.attempts = append(st.attempts, now)
+	attempt := len(st.attempts)
+	e.strategySwitching = true
 	oldDes, oldTun, oldDNS := e.des, e.tun, e.dns
 	captureSession, sessionCtx, closeOrphan := e.cap, e.sessionContextLocked(), e.closeOrphan
 	startDes, startTun, startDNS := e.startDesync, e.startTunnel, e.startDNS
@@ -166,19 +180,137 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 			info := e.cap.Info()
 			e.captureInfo = &info
 		}
+		if component == "dns" {
+			e.reapplyDNSPolicyLocked()
+		}
+		e.recoveryStateLocked(component).healthySince = now
 		e.failureKey = ""
 		e.statusLocked()
 		e.refreshNetworkStatusLocked()
-		e.recordFailureLocked(diag.Failure{Component: component, Event: "recovered", Attempt: attempt + 1})
+		e.recordFailureLocked(diag.Failure{Component: component, Event: "recovered", Attempt: attempt})
 	} else {
 		if event == "cleanup_failed" {
-			e.recoveryAttempts[component] = recoveryBudget
+			e.recoveryStateLocked(component).lockedOut = true
 		}
-		e.recordFailureLocked(diag.Failure{Component: component, Event: event, Attempt: attempt + 1})
+		e.recordFailureLocked(diag.Failure{Component: component, Event: event, Attempt: attempt})
+		if component == "desync" && e.recoveryExhaustedAtLocked("desync", now) {
+			st := e.recoveryStateLocked("desync")
+			if !e.activateDesyncFallbackLocked(now, "recovery_exhausted", attempt) && !st.exhaustedLogged {
+				e.recordFailureLocked(diag.Failure{Component: component, Event: "recovery_exhausted", Attempt: attempt})
+				st.exhaustedLogged = true
+			}
+		}
+		e.refreshNetworkStatusLocked()
 		if err == nil {
 			err = fmt.Errorf("component returned no healthy session")
 		}
 	}
+	e.publishOperationLocked("")
+	e.mu.Unlock()
+}
+
+// activateDesyncFallbackLocked switches the selective gateway to sing-box's
+// built-in TLS record fragmentation when ByeDPI cannot recover. Caller holds mu.
+func (e *Engine) activateDesyncFallbackLocked(now time.Time, reason string, attempt int) bool {
+	if e.layer != layerSelective || e.desyncFallback || e.tunnelConfig == nil || e.startTunnel == nil {
+		return false
+	}
+	next := *e.tunnelConfig
+	next.DesyncFallback = true
+	next.DesyncSOCKS = ""
+	next.GroupPaths = e.groupPathsLocked()
+	if !e.rebuildGatewayLocked(next) {
+		return false
+	}
+	if e.des != nil {
+		_ = e.des.Close()
+	}
+	e.des, e.desyncInfo = nil, nil
+	e.desyncFallback = true
+	e.lastDesyncRetry = now
+	e.layerReason = "desync_fallback"
+	e.failureKey = ""
+	e.recordFailureLocked(diag.Failure{Component: "desync", Event: "tls_record_fragment_fallback", Reason: reason, Attempt: attempt})
+	e.refreshNetworkStatusLocked()
+	return true
+}
+
+func (e *Engine) shouldRetryDesyncFromFallbackLocked(now time.Time) bool {
+	if e.layer != layerSelective || !e.desyncFallback || e.groupWork || e.strategySwitching {
+		return false
+	}
+	if e.desyncConfig == nil || e.startDesync == nil || e.tunnelConfig == nil || e.startTunnel == nil {
+		return false
+	}
+	if st := e.recovery["desync"]; st != nil && st.lockedOut {
+		return false
+	}
+	if !e.lastDesyncRetry.IsZero() && now.Sub(e.lastDesyncRetry) < desyncFallbackRetryInterval {
+		return false
+	}
+	return true
+}
+
+// retryDesyncFromFallbackLocked tries to restart ByeDPI off-lock and restore
+// the selective gateway from tls_record_fragment fallback. Caller holds mu and
+// this method always releases it.
+func (e *Engine) retryDesyncFromFallbackLocked(generation uint64, now time.Time) {
+	e.lastDesyncRetry = now
+	e.strategySwitching = true
+	desCfg := *e.desyncConfig
+	desCfg.ProbeHost = ""
+	startDes := e.startDesync
+	oldTun := e.tun
+	e.publishOperationLocked("recovery_desync")
+	e.mu.Unlock()
+
+	nextDes, err := startDes(desCfg)
+
+	e.mu.Lock()
+	if !e.currentSessionLocked(generation) || !e.desyncFallback || e.tun != oldTun {
+		if e.currentSessionLocked(generation) {
+			e.strategySwitching = false
+			e.publishOperationLocked("")
+		}
+		e.mu.Unlock()
+		if nextDes != nil {
+			_ = nextDes.Close()
+		}
+		return
+	}
+	if err != nil || nextDes == nil || !nextDes.Info().Up {
+		e.strategySwitching = false
+		e.publishOperationLocked("")
+		e.mu.Unlock()
+		if nextDes != nil {
+			_ = nextDes.Close()
+		}
+		return
+	}
+	nextTunCfg := *e.tunnelConfig
+	nextTunCfg.DesyncFallback = false
+	nextTunCfg.DesyncSOCKS = nextDes.SocksAddr()
+	nextTunCfg.GroupPaths = e.groupPathsLocked()
+	rebuilt := e.rebuildGatewayLocked(nextTunCfg)
+	if !rebuilt {
+		e.refreshNetworkStatusLocked()
+		e.publishOperationLocked("")
+		e.mu.Unlock()
+		_ = nextDes.Close()
+		return
+	}
+	desInfo := nextDes.Info()
+	e.des, e.desyncInfo = nextDes, &desInfo
+	e.desyncFallback = false
+	e.layerReason = ""
+	e.failureKey = ""
+	st := e.recoveryStateLocked("desync")
+	st.attempts = nil
+	st.lockedOut = false
+	st.exhaustedLogged = false
+	st.healthySince = now
+	e.recordFailureLocked(diag.Failure{Component: "desync", Event: "recovered_from_fallback"})
+	e.refreshNetworkStatusLocked()
 	e.publishOperationLocked("")
 	e.mu.Unlock()
 }

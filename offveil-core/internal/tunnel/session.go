@@ -44,6 +44,7 @@ type session struct {
 	controlHealthy  bool
 	exitOrigin      string
 	stderr          *proc.TailBuffer
+	noiseRelay      *warpNoiseRelay
 }
 
 // stderrClass classifies the live log tail without exporting it.
@@ -205,7 +206,27 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 		}
 	}
 
-	build, err := BuildSingBox(buildParamsFrom(cfg, provider, warp, reality))
+	var noiseRelay *warpNoiseRelay
+	keepRelay := false
+	defer func() {
+		if !keepRelay && noiseRelay != nil {
+			_ = noiseRelay.Close()
+		}
+	}()
+	params := buildParamsFrom(cfg, provider, warp, reality)
+	if provider == ProviderWARP && warp != nil && warp.Noise && !cfg.SkipStart {
+		target := warp.EndpointIPv4
+		if target == "" {
+			target = warp.EndpointHost
+		}
+		noiseRelay, err = startWARPNoiseRelay(target, cfg.EgressInterface, warpNoiseOptions{})
+		if err != nil {
+			return nil, false, FailDial, stageError("noise_relay", "", err)
+		}
+		params.WARPPeerOverride = noiseRelay.Addr()
+	}
+
+	build, err := BuildSingBox(params)
 	if err != nil {
 		return nil, false, FailConfig, stageError("configuration", "", err)
 	}
@@ -241,7 +262,9 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 		provider:       provider,
 		configPath:     cfgPath,
 		peerExclusions: networkPeerExclusions(warp, reality),
+		noiseRelay:     noiseRelay,
 	}
+	keepRelay = true
 	s.lastProbe.Store(FailClass(""))
 	s.lastProbeAt.Store("")
 	s.failDetail.Store("")
@@ -294,6 +317,16 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 			}
 			child.Close()
 			return child, fmt.Errorf("socks not ready: %w; stderr: %s", err, stderr.String())
+		}
+		if clashAddr := cfg.clash.address(); clashAddr != "" {
+			if err := proc.WaitTCPContext(readiness, clashAddr, 8*time.Second, child); err != nil {
+				s.exitOrigin = "cleanup"
+				if !child.Running() {
+					s.exitOrigin = "natural"
+				}
+				child.Close()
+				return child, fmt.Errorf("selector control not ready: %w; stderr: %s", err, stderr.String())
+			}
 		}
 		if windowsTUN {
 			// socks-in binds before tun-in finishes cold-loading Wintun. Wait for
@@ -467,19 +500,25 @@ func (s *session) ProviderID() ProviderID { return s.provider }
 
 func (s *session) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.up.Store(false)
-	if s.child == nil {
-		if s.configPath != "" {
-			_ = os.Remove(s.configPath)
-		}
-		return nil
+	child := s.child
+	relay := s.noiseRelay
+	s.noiseRelay = nil
+	configPath := s.configPath
+	s.mu.Unlock()
+
+	if child != nil {
+		child.Close()
 	}
-	s.child.Close()
-	if s.configPath != "" {
-		_ = os.Remove(s.configPath)
+	if relay != nil {
+		_ = relay.Close()
 	}
-	slog.Info("tunnel: stopped", "socks", s.socks)
+	if configPath != "" {
+		_ = os.Remove(configPath)
+	}
+	if child != nil {
+		slog.Info("tunnel: stopped", "socks", s.socks)
+	}
 	return nil
 }
 
@@ -553,10 +592,12 @@ func buildParamsFrom(cfg Config, provider ProviderID, warp *WARPProfile, reality
 		DNSAddress:        cfg.DNSAddress,
 
 		Selective:          cfg.Selective,
+		DesyncFallback:     cfg.DesyncFallback,
 		Groups:             cfg.Groups,
 		GroupPaths:         cfg.GroupPaths,
 		ExcludeSuffixes:    cfg.ExcludeSuffixes,
 		QuicRejectSuffixes: cfg.QuicRejectSuffixes,
+		QuicRejectAll:      cfg.QuicRejectAll,
 		ClashController:    cfg.clash.address(),
 		ClashSecret:        cfg.clash.token(),
 	}
@@ -579,10 +620,6 @@ func splitDesyncSOCKS(addr string) (string, int) {
 		host = "127.0.0.1"
 	}
 	return host, n
-}
-
-func waitSOCKS(addr string, timeout time.Duration) error {
-	return proc.WaitTCP(addr, timeout, nil)
 }
 
 func resolveDataDir(explicit string) (string, error) {

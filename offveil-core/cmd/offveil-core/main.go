@@ -341,10 +341,6 @@ func printServiceStatus() {
 	fmt.Printf("%s: %s\n", appservice.Name, name)
 }
 
-func runClient(method string) error {
-	return runClientWithTimeout(method, 25*time.Second)
-}
-
 func runClientWithTimeout(method string, timeout time.Duration) error {
 	if method == "diagnostics" {
 		fmt.Fprintln(os.Stderr, "Requesting diagnostics; waiting for the daemon response...")

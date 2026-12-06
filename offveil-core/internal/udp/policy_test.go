@@ -28,3 +28,15 @@ func TestQUICRejectIsProtocolOnly(t *testing.T) {
 		t.Fatalf("non-generic QUIC rule: %v", rule)
 	}
 }
+
+func TestForSelectiveReflectsMeasuredQUICFiltering(t *testing.T) {
+	if got := udp.ForSelective("desync", false); got.Quic != udp.QuicDropForDesyncGroups {
+		t.Fatalf("desync unfiltered: %+v", got)
+	}
+	if got := udp.ForSelective("desync", true); got.Quic != udp.QuicDrop || got.Path != udp.PathDirect {
+		t.Fatalf("desync QUIC filtered: %+v", got)
+	}
+	if got := udp.ForSelective("tunnel", true); got.Quic != udp.QuicPass || got.Path != udp.PathTunnel {
+		t.Fatalf("tunnel QUIC filtered: %+v", got)
+	}
+}

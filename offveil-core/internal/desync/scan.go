@@ -37,9 +37,6 @@ type ScanConfig struct {
 	// RequiredTLS12 are canary destinations that must additionally complete a
 	// TLS 1.2 handshake (where server certificates are plaintext on the wire).
 	RequiredTLS12 []string
-	// PassThroughFirst runs each candidate the way it is deployed: an
-	// untouched first group, then the candidate on reset/timeout.
-	PassThroughFirst bool
 	// VerifyHosts are explicit targets or independent connectivity controls.
 	VerifyHosts []string
 	// VerifyQuorum is the required number of successes; zero requires all hosts.
@@ -48,7 +45,7 @@ type ScanConfig struct {
 	Timeout time.Duration
 	// PerStrategy caps each candidate probe (default ScanPerStrategyTimeout).
 	PerStrategy time.Duration
-	// Concurrency bounds isolated trial helpers; defaults to two (maximum four).
+	// Concurrency bounds isolated trial helpers; defaults to three (maximum four).
 	Concurrency int
 	// Candidates defaults to NativeScanCandidates().
 	Candidates []Strategy
@@ -79,7 +76,7 @@ type Tried struct {
 // ScanResult is the outcome of a limited blockcheck-style pass.
 type ScanResult struct {
 	OK       bool     `json:"ok"`
-	Strategy Strategy `json:"strategy,omitempty"`
+	Strategy Strategy `json:"strategy,omitzero"`
 	Tried    []Tried  `json:"tried,omitempty"`
 	Took     string   `json:"took,omitempty"`
 	Reason   string   `json:"reason,omitempty"`
@@ -155,6 +152,10 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 	}
 	var candidates []candidate
 	for _, strat := range cands {
+		// Test candidates directly without a pass-through group 0 so drop-DPI
+		// timeouts do not spend extra seconds on every trial; callers wrap the
+		// winning candidate with PassThroughFirst during live verification.
+		strat = StripPassThrough(strat)
 		if strat.ID == "" || len(strat.Args) == 0 {
 			continue
 		}
@@ -163,14 +164,11 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 				continue
 			}
 		}
-		if cfg.PassThroughFirst {
-			strat = PassThroughFirst(strat)
-		}
 		candidates = append(candidates, candidate{len(candidates), strat})
 	}
 	concurrency := cfg.Concurrency
 	if concurrency <= 0 {
-		concurrency = 2
+		concurrency = 3
 	}
 	concurrency = min(concurrency, 4, len(candidates))
 	type completed struct {

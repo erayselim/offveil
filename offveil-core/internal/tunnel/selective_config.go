@@ -97,7 +97,10 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 	if p.EgressInterface != "" {
 		direct["bind_interface"] = p.EgressInterface
 	}
-	rules := []any{map[string]any{"action": "sniff"}, map[string]any{"protocol": "dns", "action": "hijack-dns"}}
+	rules := []any{
+		map[string]any{"action": "sniff", "timeout": "100ms"},
+		map[string]any{"protocol": "dns", "action": "hijack-dns"},
+	}
 	inbounds := []any{map[string]any{"type": "socks", "tag": "socks-in", "listen": p.ListenIP, "listen_port": p.ListenPort}}
 	if p.EnableTUN {
 		if p.TUNInterface == "" {
@@ -131,6 +134,14 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 	if len(p.ExcludeSuffixes) > 0 {
 		rules = append(rules, map[string]any{"domain_suffix": p.ExcludeSuffixes, "outbound": "direct"})
 	}
+	if p.DesyncFallback {
+		// Split TLS ClientHello records on direct egress when ByeDPI is down.
+		// Private networks, route exclusions, and excluded suffixes exit above.
+		rules = append(rules,
+			map[string]any{"ip_version": 4, "network": "tcp", "protocol": "tls", "action": "route-options", "tls_record_fragment": true},
+			map[string]any{"ip_version": 4, "network": "tcp", "port": 443, "action": "route-options", "tls_record_fragment": true},
+		)
+	}
 	var selectors []any
 	var extraOutbounds []any
 	if remote {
@@ -148,7 +159,7 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 					"default": tcpDefault, "interrupt_exist_connections": true},
 				map[string]any{"type": "selector", "tag": selectorTag(group.ID, "udp"), "outbounds": []string{"direct", PathTunnel},
 					"default": udpDefault, "interrupt_exist_connections": true})
-			if groupHasQuicReject(group, p.QuicRejectSuffixes) {
+			if p.QuicRejectAll || groupHasQuicReject(group, p.QuicRejectSuffixes) {
 				needQuicDrop = true
 				selectors = append(selectors,
 					map[string]any{"type": "selector", "tag": selectorTag(group.ID, "quic"), "outbounds": []string{quicDropTag, PathTunnel},
@@ -163,13 +174,21 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 		if needQuicDrop {
 			extraOutbounds = append(extraOutbounds, map[string]any{"type": "block", "tag": quicDropTag})
 		}
-		if extraQuic := suffixesOutsideGroups(p.QuicRejectSuffixes, p.Groups); len(extraQuic) > 0 {
+		if p.QuicRejectAll {
+			quic := udp.QuicRejectRule()
+			quic["ip_version"] = 4
+			rules = append(rules, quic)
+		} else if extraQuic := suffixesOutsideGroups(p.QuicRejectSuffixes, p.Groups); len(extraQuic) > 0 {
 			quic := udp.QuicRejectRule()
 			quic["domain_suffix"] = extraQuic
 			rules = append(rules, quic)
 		}
 	} else {
-		if len(p.QuicRejectSuffixes) > 0 {
+		if p.QuicRejectAll {
+			quic := udp.QuicRejectRule()
+			quic["ip_version"] = 4
+			rules = append(rules, quic)
+		} else if len(p.QuicRejectSuffixes) > 0 {
 			quic := udp.QuicRejectRule()
 			quic["domain_suffix"] = p.QuicRejectSuffixes
 			rules = append(rules, quic)

@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 )
 
 // NetworkCheckBudget bounds the whole check, including optional targets. The
@@ -426,8 +426,7 @@ func networkErrorClass(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "cancelled"
 	}
-	var networkErr net.Error
-	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+	if neterr.IsTimeout(err) {
 		return "timeout"
 	}
 	var certErr *tls.CertificateVerificationError
@@ -437,11 +436,14 @@ func networkErrorClass(err error) string {
 	if errors.As(err, &certErr) || errors.As(err, &unknownCA) || errors.As(err, &hostname) || errors.As(err, &invalidCert) {
 		return "certificate"
 	}
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) {
+	if neterr.IsReset(err) {
 		return "reset"
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if neterr.IsRefused(err) {
 		return "refused"
+	}
+	if neterr.IsUnreachable(err) {
+		return "unreachable"
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return "unexpected_eof"

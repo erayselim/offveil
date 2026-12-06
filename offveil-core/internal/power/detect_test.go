@@ -34,3 +34,16 @@ func TestNewerWake(t *testing.T) {
 		t.Fatal("zero prev")
 	}
 }
+
+func TestShouldResumeDebounce(t *testing.T) {
+	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	if !power.ShouldResume(time.Time{}, base, 10*time.Second) {
+		t.Fatal("first resume must fire")
+	}
+	if power.ShouldResume(base, base.Add(4*time.Second), 10*time.Second) {
+		t.Fatal("rapid repeated resume must be coalesced")
+	}
+	if !power.ShouldResume(base, base.Add(10*time.Second), 10*time.Second) {
+		t.Fatal("resume after debounce must fire")
+	}
+}

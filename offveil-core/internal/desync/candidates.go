@@ -23,6 +23,30 @@ func ScanCandidates() []Strategy {
 			Note: "TLS record header split plus middle-of-SNI record split",
 		},
 		{
+			ID: "byedpi:tlsrec-sni",
+			Args: []string{
+				"--no-domain",
+				"--timeout", "3",
+				"--tlsrec", "1+s",
+			},
+			Note: "TLS record split in SNI only",
+		},
+		{
+			ID:   "byedpi:tlsrec-sni-mid",
+			Args: []string{"--no-domain", "--timeout", "3", "--tlsrec", "0+sm"},
+			Note: "TLS record boundary inside SNI, independent of TCP segmentation",
+		},
+		{
+			ID:   "byedpi:split-tlsrec",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--split", "1+s", "--tlsrec", "1+s"},
+			Note: "Combine TCP and TLS record splits for different DPI reassembly paths",
+		},
+		{
+			ID:   "byedpi:split-disorder-tlsrec",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "1+s", "--disorder", "3+s", "--tlsrec", "1+s"},
+			Note: "Windows split/disorder plus a separate TLS record boundary",
+		},
+		{
 			ID:   "byedpi:split2-disorder",
 			Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--disorder", "3+s", "--mod-http", "h,d"},
 			Note: "TLS record header split plus SNI disorder and HTTP header mix",
@@ -54,15 +78,20 @@ func ScanCandidates() []Strategy {
 			Note: "SNI-offset split + disorder (README Windows)",
 		},
 		{
+			ID:   "byedpi:split-sni-mid",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--split", "0+sm"},
+			Note: "TCP header and middle-of-SNI splits without TTL-dependent tricks",
+		},
+		{
 			ID: "byedpi:disorder-fake",
 			Args: []string{
 				"--no-domain",
 				"--timeout", "3",
 				"--disorder", "1",
 				"--fake", "-1",
-				"--ttl", "8",
+				"--ttl", "4",
 			},
-			Note: "Windows fake+disorder (README)",
+			Note: "Windows fake+disorder with short TTL (regional hop budget)",
 		},
 		{
 			ID: "byedpi:disorder-fake-ttl5",
@@ -73,38 +102,46 @@ func ScanCandidates() []Strategy {
 				"--fake", "-1",
 				"--ttl", "5",
 			},
-			Note: "Fake with lower TTL (ISP-sensitive)",
-		},
-		{
-			ID: "byedpi:tlsrec-sni",
-			Args: []string{
-				"--no-domain",
-				"--timeout", "3",
-				"--tlsrec", "1+s",
-			},
-			Note: "TLS record split in SNI only",
-		},
-		{
-			ID:   "byedpi:split-sni-mid",
-			Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--split", "0+sm"},
-			Note: "TCP header and middle-of-SNI splits without TTL-dependent tricks",
-		},
-		{
-			ID:   "byedpi:tlsrec-sni-mid",
-			Args: []string{"--no-domain", "--timeout", "3", "--tlsrec", "0+sm"},
-			Note: "TLS record boundary inside SNI, independent of TCP segmentation",
-		},
-		{
-			ID:   "byedpi:split-tlsrec",
-			Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--split", "1+s", "--tlsrec", "1+s"},
-			Note: "Combine TCP and TLS record splits for different DPI reassembly paths",
-		},
-		{
-			ID:   "byedpi:split-disorder-tlsrec",
-			Args: []string{"--no-domain", "--timeout", "3", "--split", "1+s", "--disorder", "3+s", "--tlsrec", "1+s"},
-			Note: "Windows split/disorder plus a separate TLS record boundary",
+			Note: "Fake with TTL 5 (ISP-sensitive)",
 		},
 	}
+}
+
+// PrioritizeCandidates orders scan candidates so TTL-independent TLS record
+// splits (signed ruleset first, then built-in) and the remaining signed ruleset
+// candidates run before non-tlsrec built-in fallbacks.
+func PrioritizeCandidates(ruleset, builtin []Strategy) []Strategy {
+	rulesetIDs := make(map[string]bool, len(ruleset))
+	var rulesetTLSRec, rulesetOther []Strategy
+	for _, s := range ruleset {
+		if s.ID == "" {
+			continue
+		}
+		rulesetIDs[s.ID] = true
+		if isTTLIndependentTLSRec(s) {
+			rulesetTLSRec = append(rulesetTLSRec, s)
+		} else {
+			rulesetOther = append(rulesetOther, s)
+		}
+	}
+	var builtinTLSRec, builtinOther []Strategy
+	for _, s := range builtin {
+		if s.ID == "" || rulesetIDs[s.ID] {
+			continue
+		}
+		if isTTLIndependentTLSRec(s) {
+			builtinTLSRec = append(builtinTLSRec, s)
+		} else {
+			builtinOther = append(builtinOther, s)
+		}
+	}
+	return MergeCandidates(rulesetTLSRec, builtinTLSRec, rulesetOther, builtinOther)
+}
+
+func isTTLIndependentTLSRec(s Strategy) bool {
+	return hasFlag(s.Args, "--tlsrec", "-r") &&
+		!ContainsDarwinUnsupported(s.Args) &&
+		!hasFlag(s.Args, "--oob", "-o")
 }
 
 // StrategyByID returns a named candidate or false.

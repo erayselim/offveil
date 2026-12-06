@@ -46,6 +46,12 @@ git apply --check "${ROOT}/patches/byedpi-darwin-bind-interface.patch"
 git apply "${ROOT}/patches/byedpi-darwin-bind-interface.patch"
 git apply --check "${ROOT}/patches/byedpi-darwin-accept.patch"
 git apply "${ROOT}/patches/byedpi-darwin-accept.patch"
+git apply --check "${ROOT}/patches/byedpi-darwin-poll-fd.patch"
+git apply "${ROOT}/patches/byedpi-darwin-poll-fd.patch"
+git apply --check "${ROOT}/patches/byedpi-on-fin-client-close.patch"
+git apply "${ROOT}/patches/byedpi-on-fin-client-close.patch"
+git apply --check "${ROOT}/patches/byedpi-darwin-timeout.patch"
+git apply "${ROOT}/patches/byedpi-darwin-timeout.patch"
 
 make
 if [[ ! -f ./ciadpi ]]; then

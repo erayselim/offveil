@@ -8,9 +8,9 @@ import (
 	"io"
 	"net"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 	"golang.org/x/net/proxy"
 )
 
@@ -120,24 +120,11 @@ func classifyDialErr(err error) FailClass {
 	if err == nil {
 		return FailOK
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if neterr.IsTimeout(err) {
 		return FailTimeout
 	}
-
-	var op *net.OpError
-	if errors.As(err, &op) {
-		if op.Timeout() {
-			return FailTimeout
-		}
-		if errors.Is(op.Err, syscall.ECONNRESET) || errors.Is(op.Err, syscall.ECONNABORTED) {
-			return FailReset
-		}
-		msg := strings.ToLower(op.Err.Error())
-		if strings.Contains(msg, "forcibly closed") ||
-			strings.Contains(msg, "connection reset") ||
-			strings.Contains(msg, "wsarecv") {
-			return FailReset
-		}
+	if neterr.IsReset(err) {
+		return FailReset
 	}
 
 	msg := strings.ToLower(err.Error())
@@ -148,6 +135,7 @@ func classifyDialErr(err error) FailClass {
 		return FailTimeout
 	case strings.Contains(msg, "connection reset"),
 		strings.Contains(msg, "forcibly closed"),
+		strings.Contains(msg, "connection aborted"),
 		strings.Contains(msg, "broken pipe"):
 		return FailReset
 	case strings.Contains(msg, "tls:"),
@@ -158,10 +146,6 @@ func classifyDialErr(err error) FailClass {
 		return FailSSLErr
 	}
 
-	var te interface{ Timeout() bool }
-	if errors.As(err, &te) && te.Timeout() {
-		return FailTimeout
-	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		// Early close after ClientHello ≈ DPI reset (ByeDPI torst).
 		return FailReset

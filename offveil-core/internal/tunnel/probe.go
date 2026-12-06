@@ -9,9 +9,9 @@ import (
 	"io"
 	"net"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/neterr"
 	"golang.org/x/net/proxy"
 )
 
@@ -135,8 +135,11 @@ func classifyDialErr(err error) FailClass {
 	if err == nil {
 		return FailOK
 	}
+	if neterr.IsTimeout(err) {
+		return FailTimeout
+	}
 	msg := strings.ToLower(err.Error())
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") || strings.Contains(msg, "i/o timeout") {
+	if strings.Contains(msg, "timeout") || strings.Contains(msg, "i/o timeout") {
 		return FailTimeout
 	}
 	var certificate *tls.CertificateVerificationError
@@ -148,14 +151,11 @@ func classifyDialErr(err error) FailClass {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(msg, "unexpected eof") {
 		return FailEOF
 	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		switch errno {
-		case syscall.ECONNRESET, syscall.ECONNABORTED:
-			return FailReset
-		case syscall.ECONNREFUSED:
-			return FailRefused
-		}
+	if neterr.IsReset(err) {
+		return FailReset
+	}
+	if neterr.IsRefused(err) {
+		return FailRefused
 	}
 	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused") {
 		return FailRefused

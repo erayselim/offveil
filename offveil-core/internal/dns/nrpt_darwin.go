@@ -51,5 +51,3 @@ func RemoveNRPT() error {
 func FlushResolverCache() {
 	_ = liveSystemDNS().Flush()
 }
-
-func reloadDNSClient() { FlushResolverCache() }
