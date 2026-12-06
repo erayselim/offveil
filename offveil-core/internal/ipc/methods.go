@@ -19,7 +19,7 @@ func paramsBytes(params map[string]any) int {
 // AllowedMethod is the UI↔core RPC allowlist (docs/contracts.md §2.2).
 func AllowedMethod(method string) bool {
 	switch method {
-	case "ping", "health", "status", "start", "stop", "restart", "shutdown", "test", "diagnostics", "repair":
+	case "ping", "health", "status", "start", "stop", "restart", "shutdown", "test", "diagnostics", "repair", "split_tunnel_get", "split_tunnel_set":
 		return true
 	default:
 		return false

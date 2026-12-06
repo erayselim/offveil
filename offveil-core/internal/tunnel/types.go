@@ -139,7 +139,12 @@ type Config struct {
 	TunnelProvider ProviderID
 	// WARPProfile is a preflighted profile; startup never registers WARP.
 	WARPProfile *WARPProfile
-	clash       *clashControl
+	// SplitTunnelMode is "", "all", "inclusive", or "exclusive".
+	SplitTunnelMode string
+	// SplitRuleSetPath is the local sing-box source rule-set JSON path when
+	// SplitTunnelMode is "inclusive" or "exclusive".
+	SplitRuleSetPath string
+	clash            *clashControl
 }
 
 // DefaultConfig returns selective-tunnel defaults.

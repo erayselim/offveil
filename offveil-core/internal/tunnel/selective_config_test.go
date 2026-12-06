@@ -167,10 +167,7 @@ func TestWARPEndpointCandidatesCoverPortsAndKeepRememberedFirst(t *testing.T) {
 }
 
 func TestNativeSelectorSwitchKeepsGatewayRunning(t *testing.T) {
-	bin := os.Getenv("OFFVEIL_SINGBOX_TEST")
-	if bin == "" {
-		t.Skip("set OFFVEIL_SINGBOX_TEST to the pinned sing-box binary")
-	}
+	bin := nativeSingBoxBin(t)
 	warp := selectiveTestWARP(t)
 	warp.EndpointIPv4 = "127.0.0.1:9"
 	cfg := Config{Selective: true, BinaryPath: bin, DataDir: t.TempDir(), ListenIP: "127.0.0.1", ListenPort: 18197,
@@ -351,10 +348,7 @@ func TestSelectiveConfigQuicRejectAllRespectsExclusionsAndTunneledGroups(t *test
 }
 
 func TestNativeSelectiveConfig(t *testing.T) {
-	bin := os.Getenv("OFFVEIL_SINGBOX_TEST")
-	if bin == "" {
-		t.Skip("set OFFVEIL_SINGBOX_TEST to the pinned sing-box binary")
-	}
+	bin := nativeSingBoxBin(t)
 	for name, tc := range map[string]struct {
 		warp         *WARPProfile
 		quicAll      bool
@@ -435,10 +429,7 @@ func TestSelectiveConfigDesyncFallbackUsesTLSRecordFragment(t *testing.T) {
 }
 
 func TestNativeDesyncFallbackSelectorSwitch(t *testing.T) {
-	bin := os.Getenv("OFFVEIL_SINGBOX_TEST")
-	if bin == "" {
-		t.Skip("set OFFVEIL_SINGBOX_TEST to the pinned sing-box binary")
-	}
+	bin := nativeSingBoxBin(t)
 	warp := selectiveTestWARP(t)
 	warp.EndpointIPv4 = "127.0.0.1:9"
 	cfg := Config{
@@ -503,10 +494,7 @@ func (c *recordCountingConn) Write(p []byte) (int, error) {
 }
 
 func TestNativeTLSRecordFragmentSplitsClientHello(t *testing.T) {
-	bin := os.Getenv("OFFVEIL_SINGBOX_TEST")
-	if bin == "" {
-		t.Skip("set OFFVEIL_SINGBOX_TEST to the pinned sing-box binary")
-	}
+	bin := nativeSingBoxBin(t)
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

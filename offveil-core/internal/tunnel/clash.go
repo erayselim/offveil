@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -104,4 +105,122 @@ func (c *clashControl) current(ctx context.Context, selector string) (string, er
 		return "", err
 	}
 	return out.Now, nil
+}
+
+type clashConnectionMetadata struct {
+	Network     string `json:"network"`
+	Type        string `json:"type"`
+	ProcessPath string `json:"processPath"`
+}
+
+type clashConnection struct {
+	ID       string                  `json:"id"`
+	Metadata clashConnectionMetadata `json:"metadata"`
+	Chains   []string                `json:"chains"`
+	Rule     string                  `json:"rule"`
+}
+
+func (c *clashControl) listConnections(ctx context.Context) ([]clashConnection, error) {
+	if c == nil {
+		return nil, fmt.Errorf("clash control unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+c.addr+"/connections", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	resp, err := clashHTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list connections: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("list connections: HTTP %d", resp.StatusCode)
+	}
+	var snapshot struct {
+		Connections []clashConnection `json:"connections"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&snapshot); err != nil {
+		return nil, fmt.Errorf("decode connections: %w", err)
+	}
+	return snapshot.Connections, nil
+}
+
+func (c *clashControl) closeConnection(ctx context.Context, id string) error {
+	if c == nil {
+		return fmt.Errorf("clash control unavailable")
+	}
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	endpoint := "http://" + c.addr + "/connections/" + url.PathEscape(id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	resp, err := clashHTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("close connection %s: %w", id, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("close connection %s: HTTP %d", id, resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *clashControl) closeAllConnections(ctx context.Context) error {
+	if c == nil {
+		return fmt.Errorf("clash control unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+c.addr+"/connections", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	resp, err := clashHTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("close all connections: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("close all connections: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// normalizeClashProcessPath strips the trailing " (<user>)" / " (<uid>)" suffix
+// that sing-box appends to Clash API processPath values on Unix/macOS and drops
+// bare UID strings when no executable path was resolved.
+func normalizeClashProcessPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasSuffix(s, ")") {
+		if idx := strings.LastIndex(s, " ("); idx > 0 {
+			inner := s[idx+2 : len(s)-1]
+			if inner != "" && !strings.ContainsAny(inner, `/\`) {
+				s = s[:idx]
+			}
+		}
+	}
+	if !looksLikeAbsolutePath(s) {
+		return ""
+	}
+	return s
+}
+
+func looksLikeAbsolutePath(s string) bool {
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\\`) {
+		return true
+	}
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	return false
 }

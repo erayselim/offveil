@@ -23,6 +23,7 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/proc"
 	"github.com/erayselim/offveil/offveil-core/internal/repair"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
+	"github.com/erayselim/offveil/offveil-core/internal/splittunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/udp"
 	"github.com/erayselim/offveil/offveil-core/internal/version"
@@ -108,6 +109,10 @@ type Engine struct {
 
 	strategyStore *desync.StrategyStore
 	scanDesync    desync.ScanFunc
+
+	splitStore   *splittunnel.Store
+	splitTracker *splittunnel.Tracker
+	splitScanner splittunnel.ProcessScanner
 
 	reprobeCancel context.CancelFunc
 	// Bounded DNS demand count; hostnames never enter exported diagnostics.
@@ -285,6 +290,18 @@ func (e *Engine) WithRepair(fn RepairFunc) *Engine {
 	return e
 }
 
+// WithSplitTunnelStore overrides split-tunnel config persistence (unit tests).
+func (e *Engine) WithSplitTunnelStore(store *splittunnel.Store) *Engine {
+	e.splitStore = store
+	return e
+}
+
+// WithSplitProcessScanner overrides OS process scanning for the split-tunnel tracker (unit tests).
+func (e *Engine) WithSplitProcessScanner(fn splittunnel.ProcessScanner) *Engine {
+	e.splitScanner = fn
+	return e
+}
+
 // Start begins protection: Job + DoH + capture snapshot + DNS stub + ByeDPI + TUN dataplane.
 func (e *Engine) Start(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.mu.Lock()
@@ -316,6 +333,7 @@ func (e *Engine) stopLocked() (*ipc.Status, *ipc.RPCError) {
 	e.publishOperationLocked("cleanup")
 	defer e.publishOperationLocked("")
 	slog.Info("engine: stop")
+	e.stopSplitTrackerLocked()
 	e.stopReliabilityLocked()
 	e.stopReprobeLocked()
 	e.cleanup.Run("stop")
@@ -379,6 +397,7 @@ func (e *Engine) CrashCleanup(reason string) {
 	e.healing = false
 	e.cancelSessionLocked()
 	slog.Warn("engine: crash cleanup", "reason", reason, "state", e.state)
+	e.stopSplitTrackerLocked()
 	e.stopReliabilityLocked()
 	e.stopReprobeLocked()
 	e.cleanup.Run(reason)
@@ -639,6 +658,11 @@ func (e *Engine) statusLocked() *ipc.Status {
 	}
 	if h := e.healInfoLocked(); h != nil {
 		st.Heal = h
+	}
+	splitSummary := e.splitTunnelSummaryLocked()
+	st.SplitTunnel = &ipc.SplitTunnelSummary{
+		Mode:     string(splitSummary.Mode),
+		AppCount: splitSummary.AppCount,
 	}
 	return st
 }

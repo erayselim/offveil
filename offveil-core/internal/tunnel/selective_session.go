@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,9 @@ type SelectiveSession interface {
 	SetGroupPath(ctx context.Context, group, path string) error
 	GroupPaths() map[string]string
 	TunnelAvailable() bool
+	// SyncSplitConnections closes open tun-in connections whose current outbound
+	// conflicts with shouldBypass.
+	SyncSplitConnections(ctx context.Context, shouldBypass func(processPath string) bool) error
 	// StderrClass explains a stalled gateway without exporting its log.
 	StderrClass() string
 }
@@ -66,7 +70,7 @@ func startSelective(cfg Config) (Session, error) {
 		}
 	}
 	cfg.GroupPaths = paths
-	if provider != ProviderDesync {
+	if provider != ProviderDesync || isSplitTunnelActive(cfg.SplitTunnelMode) {
 		control, err := newClashControl()
 		if err != nil {
 			return nil, &StartupError{Err: err, Failures: []ProviderFailure{{ProviderID: provider, Stage: "configuration", Class: FailConfig}}}
@@ -213,6 +217,50 @@ func (s *selectiveSession) SetGroupPath(ctx context.Context, group, path string)
 	s.mu.Lock()
 	s.paths[group] = path
 	s.mu.Unlock()
+	return nil
+}
+
+func (s *selectiveSession) SyncSplitConnections(ctx context.Context, shouldBypass func(processPath string) bool) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	control := s.cfg.clash
+	s.mu.Unlock()
+	if control == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if shouldBypass == nil {
+		return control.closeAllConnections(ctx)
+	}
+	conns, err := control.listConnections(ctx)
+	if err != nil {
+		return control.closeAllConnections(ctx)
+	}
+	for _, conn := range conns {
+		if conn.Metadata.Type != "tun/tun-in" {
+			continue
+		}
+		procPath := normalizeClashProcessPath(conn.Metadata.ProcessPath)
+		wantBypass := shouldBypass(procPath)
+		currentlyDirect := len(conn.Chains) > 0 && conn.Chains[0] == "direct"
+		if currentlyDirect == wantBypass {
+			continue
+		}
+		if currentlyDirect && !wantBypass && strings.Contains(conn.Rule, "ip_is_private") {
+			continue
+		}
+		if closeErr := control.closeConnection(ctx, conn.ID); closeErr != nil {
+			if fallbackErr := control.closeAllConnections(ctx); fallbackErr != nil {
+				return closeErr
+			}
+			return nil
+		}
+	}
 	return nil
 }
 

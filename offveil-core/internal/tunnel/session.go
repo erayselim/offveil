@@ -600,6 +600,8 @@ func buildParamsFrom(cfg Config, provider ProviderID, warp *WARPProfile, reality
 		QuicRejectAll:      cfg.QuicRejectAll,
 		ClashController:    cfg.clash.address(),
 		ClashSecret:        cfg.clash.token(),
+		SplitTunnelMode:    cfg.SplitTunnelMode,
+		SplitRuleSetPath:   cfg.SplitRuleSetPath,
 	}
 }
 

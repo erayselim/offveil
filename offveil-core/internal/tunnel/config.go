@@ -114,6 +114,11 @@ type BuildParams struct {
 	// WARPPeerOverride redirects the WireGuard peer to a local loopback relay
 	// (e.g. pre-handshake UDP noise) while route exclusions keep the real IP.
 	WARPPeerOverride string
+	// SplitTunnelMode is "", "all", "inclusive", or "exclusive".
+	SplitTunnelMode string
+	// SplitRuleSetPath is the local sing-box source rule-set JSON path for
+	// active per-app split tunneling.
+	SplitRuleSetPath string
 }
 
 // BuildSingBoxConfig produces a selective SOCKS→tunnel config (no TUN).

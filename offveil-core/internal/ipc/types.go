@@ -55,6 +55,29 @@ type Status struct {
 	Network any `json:"network,omitempty"`
 	// Heal is network-change / power-resume self-heal (optional; UI may ignore).
 	Heal any `json:"heal,omitempty"`
+	// SplitTunnel is the privacy-safe per-app split-tunnel summary.
+	SplitTunnel *SplitTunnelSummary `json:"split_tunnel,omitempty"`
+}
+
+// SplitTunnelSummary is the PII-free split-tunnel state exposed in Status.
+type SplitTunnelSummary struct {
+	Mode     string `json:"mode"`
+	AppCount int    `json:"app_count"`
+}
+
+// SplitTunnelApp is one application entry in split-tunnel IPC payloads.
+type SplitTunnelApp struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	MatchScope string `json:"match_scope,omitempty"`
+}
+
+// SplitTunnelConfig is the split_tunnel_get / split_tunnel_set IPC payload.
+type SplitTunnelConfig struct {
+	Version int              `json:"version,omitempty"`
+	Mode    string           `json:"mode"`
+	Apps    []SplitTunnelApp `json:"apps"`
 }
 
 // TargetStatus is one curated package outcome.

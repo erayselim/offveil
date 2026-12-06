@@ -23,16 +23,24 @@ const bundleVersion = 1
 
 // Input is the sanitized snapshot collected by the engine / IPC layer.
 type Input struct {
-	CreatedAt string         `json:"created_at"`
-	Network   NetworkInfo    `json:"network"`
-	Cascade   CascadeInfo    `json:"cascade"`
-	Probe     *ProbeInfo     `json:"probe,omitempty"`
-	Sidecars  map[string]any `json:"sidecars,omitempty"`
-	Ruleset   map[string]any `json:"ruleset,omitempty"`
-	Heal      map[string]any `json:"heal,omitempty"`
-	Failures  []Failure      `json:"failures,omitempty"`
-	System    map[string]any `json:"system,omitempty"`
-	Notes     []string       `json:"notes,omitempty"`
+	CreatedAt   string              `json:"created_at"`
+	Network     NetworkInfo         `json:"network"`
+	Cascade     CascadeInfo         `json:"cascade"`
+	Probe       *ProbeInfo          `json:"probe,omitempty"`
+	Sidecars    map[string]any      `json:"sidecars,omitempty"`
+	Ruleset     map[string]any      `json:"ruleset,omitempty"`
+	Heal        map[string]any      `json:"heal,omitempty"`
+	SplitTunnel *SplitTunnelSummary `json:"split_tunnel,omitempty"`
+	Failures    []Failure           `json:"failures,omitempty"`
+	System      map[string]any      `json:"system,omitempty"`
+	Notes       []string            `json:"notes,omitempty"`
+}
+
+// SplitTunnelSummary records only mode and count; application names and paths
+// are never written to diagnostics bundles.
+type SplitTunnelSummary struct {
+	Mode     string `json:"mode"`
+	AppCount int    `json:"app_count"`
 }
 
 // NetworkInfo intentionally omits PublicIP (PII).
@@ -160,6 +168,9 @@ func WriteZipIn(in Input, dir string) (*BundleMeta, error) {
 		"system":            in.System,
 		"notes":             in.Notes,
 	}
+	if in.SplitTunnel != nil {
+		envelope["split_tunnel"] = in.SplitTunnel
+	}
 
 	raw, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
@@ -263,6 +274,9 @@ func buildSummary(in Input, sha string) string {
 	}
 	if in.Cascade.ErrorClass != "" {
 		b.WriteString(fmt.Sprintf("- error_class: %s\n", in.Cascade.ErrorClass))
+	}
+	if in.SplitTunnel != nil {
+		b.WriteString(fmt.Sprintf("- split_tunnel: %s (apps=%d)\n", in.SplitTunnel.Mode, in.SplitTunnel.AppCount))
 	}
 	b.WriteString("\n## Targets\n\n")
 	for _, t := range in.Cascade.Targets {

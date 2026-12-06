@@ -14,10 +14,29 @@ import (
 // direct or tunnel; QUIC on desync-only groups can be dropped so clients fall
 // back to TCP while tunneled groups carry QUIC through the tunnel.
 const (
-	PathDesync  = "desync"
-	PathTunnel  = "tunnel"
-	quicDropTag = "quic-drop"
+	PathDesync      = "desync"
+	PathTunnel      = "tunnel"
+	quicDropTag     = "quic-drop"
+	splitRuleSetTag = "split-apps"
 )
+
+func normalizeSplitMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all":
+		return "", nil
+	case "inclusive":
+		return "inclusive", nil
+	case "exclusive":
+		return "exclusive", nil
+	default:
+		return "", fmt.Errorf("unknown split-tunnel mode %q", raw)
+	}
+}
+
+func isSplitTunnelActive(raw string) bool {
+	mode, err := normalizeSplitMode(raw)
+	return err == nil && mode != ""
+}
 
 // GroupRoute is a canary group's routing scope.
 type GroupRoute struct {
@@ -92,6 +111,13 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 	if p.ListenPort == 0 {
 		p.ListenPort = 18081
 	}
+	splitMode, err := normalizeSplitMode(p.SplitTunnelMode)
+	if err != nil {
+		return nil, err
+	}
+	if splitMode != "" && strings.TrimSpace(p.SplitRuleSetPath) == "" {
+		return nil, fmt.Errorf("split-tunnel %q requires SplitRuleSetPath", splitMode)
+	}
 	remote := p.Provider == ProviderWARP || p.Provider == ProviderReality
 	direct := map[string]any{"type": "direct", "tag": "direct"}
 	if p.EgressInterface != "" {
@@ -133,6 +159,24 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 		map[string]any{"ip_cidr": networkRouteExclusions(p), "outbound": "direct"})
 	if len(p.ExcludeSuffixes) > 0 {
 		rules = append(rules, map[string]any{"domain_suffix": p.ExcludeSuffixes, "outbound": "direct"})
+	}
+	switch splitMode {
+	case "exclusive":
+		rules = append(rules, map[string]any{
+			"inbound":  []string{"tun-in"},
+			"rule_set": []string{splitRuleSetTag},
+			"outbound": "direct",
+		})
+	case "inclusive":
+		rules = append(rules, map[string]any{
+			"type": "logical",
+			"mode": "and",
+			"rules": []any{
+				map[string]any{"inbound": []string{"tun-in"}},
+				map[string]any{"rule_set": []string{splitRuleSetTag}, "invert": true},
+			},
+			"outbound": "direct",
+		})
 	}
 	if p.DesyncFallback {
 		// Split TLS ClientHello records on direct egress when ByeDPI is down.
@@ -222,12 +266,29 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 	}
 	outbounds := append([]any{direct}, extraOutbounds...)
 	outbounds = append(outbounds, selectors...)
+	routeCfg := map[string]any{
+		"auto_detect_interface":   true,
+		"default_domain_resolver": "bootstrap",
+		"final":                   "direct",
+		"rules":                   rules,
+	}
+	if splitMode != "" {
+		routeCfg["find_process"] = true
+		routeCfg["rule_set"] = []any{
+			map[string]any{
+				"type":   "local",
+				"tag":    splitRuleSetTag,
+				"format": "source",
+				"path":   p.SplitRuleSetPath,
+			},
+		}
+	}
 	cfg := map[string]any{
 		"log":       map[string]any{"level": "warn", "timestamp": true},
 		"dns":       map[string]any{"servers": []any{dnsServer}, "final": "bootstrap", "strategy": "ipv4_only"},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
-		"route":     map[string]any{"auto_detect_interface": true, "default_domain_resolver": "bootstrap", "final": "direct", "rules": rules},
+		"route":     routeCfg,
 	}
 	prependDesyncOutbound(cfg, p)
 	if remote {

@@ -211,3 +211,62 @@ func TestScrubTreeSidecarPaths(t *testing.T) {
 		t.Fatalf("expected scrubbed path placeholder, got: %s", body)
 	}
 }
+
+func TestWriteZipIncludesSplitTunnelSummaryOnly(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+
+	meta, err := diag.WriteZip(diag.Input{
+		Network: diag.NetworkInfo{ASN: "9121", Fingerprint: "fp"},
+		Cascade: diag.CascadeInfo{
+			State: "active", Protection: true, Summary: "Aktif", OutboundHint: "desync", Health: "ok",
+		},
+		SplitTunnel: &diag.SplitTunnelSummary{
+			Mode:     "exclusive",
+			AppCount: 3,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err := zip.OpenReader(meta.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	var diagJSON []byte
+	var summaryMD string
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch f.Name {
+		case "diagnostics.json":
+			diagJSON = b
+		case "summary.md":
+			summaryMD = string(b)
+		}
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(diagJSON, &doc); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := doc["split_tunnel"].(map[string]any)
+	if !ok {
+		t.Fatalf("split_tunnel missing in diagnostics.json: %s", string(diagJSON))
+	}
+	if st["mode"] != "exclusive" || st["app_count"] != float64(3) || len(st) != 2 {
+		t.Fatalf("unexpected split_tunnel object: %+v", st)
+	}
+	if !strings.Contains(summaryMD, "split_tunnel: exclusive (apps=3)") {
+		t.Fatalf("expected split_tunnel summary in summary.md: %s", summaryMD)
+	}
+}

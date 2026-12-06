@@ -1,8 +1,13 @@
 package appservice
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+
 	"github.com/erayselim/offveil/offveil-core/internal/engine"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
+	"github.com/erayselim/offveil/offveil-core/internal/splittunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/version"
 )
 
@@ -124,7 +129,98 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 		}
 		return res, nil
 
+	case "split_tunnel_get":
+		return splitTunnelToIPC(a.Eng.SplitTunnel()), nil
+
+	case "split_tunnel_set":
+		cfg, rpcErr := decodeSplitTunnelParams(params)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		saved, err := a.Eng.SetSplitTunnel(cfg)
+		if err != nil {
+			if isSplitTunnelBadRequest(err) {
+				return nil, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: err.Error()}
+			}
+			return nil, &ipc.RPCError{Code: ipc.CodeEngineFailed, Message: err.Error()}
+		}
+		return splitTunnelToIPC(saved), nil
+
 	default:
 		return nil, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "unknown method: " + method}
+	}
+}
+
+const (
+	maxSplitTunnelNameBytes = 256
+	maxSplitTunnelPathBytes = 4096
+)
+
+func decodeSplitTunnelParams(params map[string]any) (splittunnel.Config, *ipc.RPCError) {
+	if params == nil {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "missing split_tunnel config"}
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "invalid split_tunnel config"}
+	}
+	if len(raw) > ipc.MaxRequestBytes {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "payload too large"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var in ipc.SplitTunnelConfig
+	if err := dec.Decode(&in); err != nil {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "invalid split_tunnel config: " + err.Error()}
+	}
+	if in.Mode == "" {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "missing split_tunnel mode"}
+	}
+	if len(in.Apps) > splittunnel.MaxApps {
+		return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: splittunnel.ErrTooManyApps.Error()}
+	}
+	apps := make([]splittunnel.AppEntry, 0, len(in.Apps))
+	for _, app := range in.Apps {
+		if len(app.Name) > maxSplitTunnelNameBytes {
+			return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: splittunnel.ErrInvalidName.Error()}
+		}
+		if app.Path == "" || len(app.Path) > maxSplitTunnelPathBytes {
+			return splittunnel.Config{}, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: splittunnel.ErrInvalidPath.Error()}
+		}
+		apps = append(apps, splittunnel.AppEntry{
+			ID:         app.ID,
+			Name:       app.Name,
+			Path:       app.Path,
+			MatchScope: splittunnel.MatchScope(app.MatchScope),
+		})
+	}
+	return splittunnel.Config{
+		Version: in.Version,
+		Mode:    splittunnel.Mode(in.Mode),
+		Apps:    apps,
+	}, nil
+}
+
+func isSplitTunnelBadRequest(err error) bool {
+	return errors.Is(err, splittunnel.ErrInvalidMode) ||
+		errors.Is(err, splittunnel.ErrInvalidPath) ||
+		errors.Is(err, splittunnel.ErrInvalidName) ||
+		errors.Is(err, splittunnel.ErrTooManyApps)
+}
+
+func splitTunnelToIPC(cfg splittunnel.Config) ipc.SplitTunnelConfig {
+	apps := make([]ipc.SplitTunnelApp, 0, len(cfg.Apps))
+	for _, app := range cfg.Apps {
+		apps = append(apps, ipc.SplitTunnelApp{
+			ID:         app.ID,
+			Name:       app.Name,
+			Path:       app.Path,
+			MatchScope: string(app.MatchScope),
+		})
+	}
+	return ipc.SplitTunnelConfig{
+		Version: cfg.Version,
+		Mode:    string(cfg.Mode),
+		Apps:    apps,
 	}
 }

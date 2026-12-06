@@ -244,6 +244,11 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	if e.tunnelConfig != nil && e.tunnelConfig.TunnelProvider != "" {
 		tunCfg.TunnelProvider, tunCfg.WARPProfile = e.tunnelConfig.TunnelProvider, e.tunnelConfig.WARPProfile
 	}
+	splitCfg, splitPath, err := e.prepareSplitTunnelConfigLocked(&tunCfg)
+	if err != nil {
+		e.stopLayer1Locked()
+		return err
+	}
 	publish("tunnel")
 	session, err := e.startAndAttachGatewayLocked(tunCfg, publish)
 	if err != nil {
@@ -253,6 +258,7 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	e.tun, e.tunnelConfig = session, &tunCfg
 	info := session.Info()
 	e.tunnelInfo = &info
+	e.syncSplitTrackerLocked(splitCfg, splitPath)
 	if !e.layerCleanup {
 		e.layerCleanup = true
 		e.cleanup.Register("layer", func() error {
@@ -338,6 +344,7 @@ func (e *Engine) startAndAttachGatewayLocked(tunCfg tunnel.Config, publish func(
 
 // stopLayer1Locked closes the gateway and helper; DNS stays up.
 func (e *Engine) stopLayer1Locked() {
+	e.stopSplitTrackerLocked()
 	if e.tun != nil {
 		_ = e.tun.Close()
 	}

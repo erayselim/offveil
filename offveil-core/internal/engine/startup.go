@@ -185,6 +185,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 			e.strategyStore = store
 		}
 	}
+	e.ensureSplitStoreLocked()
 
 	publish("classify")
 	egress := ""

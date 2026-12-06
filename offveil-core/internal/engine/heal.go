@@ -437,6 +437,11 @@ func (e *Engine) diagnosticsInputLocked() diag.Input {
 				in.Network.Fingerprint = fp
 			}
 		}
+		splitSummary := e.splitTunnelSummaryLocked()
+		in.SplitTunnel = &diag.SplitTunnelSummary{
+			Mode:     string(splitSummary.Mode),
+			AppCount: splitSummary.AppCount,
+		}
 		return in
 	}
 	return e.buildDiagInputLocked()
@@ -533,6 +538,12 @@ func (e *Engine) buildDiagInputLocked() diag.Input {
 			"last_at":     h.LastAt,
 			"count":       h.Count,
 			"watching":    h.Watching,
+		}
+	}
+	if st.SplitTunnel != nil {
+		in.SplitTunnel = &diag.SplitTunnelSummary{
+			Mode:     st.SplitTunnel.Mode,
+			AppCount: st.SplitTunnel.AppCount,
 		}
 	}
 	return in

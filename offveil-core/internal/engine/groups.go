@@ -365,6 +365,7 @@ func (e *Engine) rebuildGatewayLocked(next tunnel.Config) bool {
 	}
 	if start(next) {
 		e.lastRebuildFail = time.Time{}
+		e.syncSplitTrackerForTunnelLocked(next)
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_rebuilt", Provider: string(next.TunnelProvider)})
 		return true
 	}
@@ -372,6 +373,7 @@ func (e *Engine) rebuildGatewayLocked(next tunnel.Config) bool {
 	if previous != nil {
 		for range 2 {
 			if start(*previous) {
+				e.syncSplitTrackerForTunnelLocked(*previous)
 				e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_restored"})
 				break
 			}
