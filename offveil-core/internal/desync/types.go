@@ -107,5 +107,7 @@ type Session interface {
 	StrategyID() string
 	// ProbeTLS dials host:443 via SOCKS and classifies the result.
 	ProbeTLS(host string) FailSignal
+	// ProbeTLS12 dials host:443 via SOCKS pinned to TLS 1.2.
+	ProbeTLS12(host string) FailSignal
 	Close() error
 }

@@ -10,7 +10,7 @@ import (
 
 const (
 	SchemaVersion = 3
-	MinVersion    = 8
+	MinVersion    = 9
 )
 
 // Canary kinds. Persistent groups are blocked on most lines and decide
@@ -47,12 +47,14 @@ type Document struct {
 }
 
 // CanaryGroup is a set of destinations that are filtered together. ProbeHosts
-// are measured; DomainSuffix decides which traffic follows the group's path.
+// are measured; TLS12Hosts are additionally verified with TLS 1.2; DomainSuffix
+// decides which traffic follows the group's path.
 type CanaryGroup struct {
 	ID           string   `json:"id"`
 	Label        string   `json:"label"`
 	Kind         string   `json:"kind"`
 	ProbeHosts   []string `json:"probe_hosts"`
+	TLS12Hosts   []string `json:"tls12_hosts,omitempty"`
 	DomainSuffix []string `json:"domain_suffix"`
 }
 
@@ -202,19 +204,23 @@ func validateCanaries(doc *Document) error {
 		if group.Kind != CanaryPersistent && group.Kind != CanaryCrisis {
 			return fmt.Errorf("ruleset: canary %q has unknown kind %q", group.ID, group.Kind)
 		}
-		group.ProbeHosts, group.DomainSuffix = uniqueHosts(group.ProbeHosts), uniqueHosts(group.DomainSuffix)
+		group.ProbeHosts, group.TLS12Hosts, group.DomainSuffix = uniqueHosts(group.ProbeHosts), uniqueHosts(group.TLS12Hosts), uniqueHosts(group.DomainSuffix)
 		if len(group.ProbeHosts) == 0 || len(group.ProbeHosts) > maxCanaryHosts {
 			return fmt.Errorf("ruleset: canary %q needs one to %d probe hosts", group.ID, maxCanaryHosts)
+		}
+		if len(group.TLS12Hosts) > maxCanaryHosts {
+			return fmt.Errorf("ruleset: canary %q has too many tls12 hosts", group.ID)
 		}
 		if len(group.DomainSuffix) == 0 || len(group.DomainSuffix) > maxCanarySuffixes {
 			return fmt.Errorf("ruleset: canary %q needs one to %d suffixes", group.ID, maxCanarySuffixes)
 		}
-		for _, host := range append(append([]string{}, group.ProbeHosts...), group.DomainSuffix...) {
+		allHosts := append(append(append([]string{}, group.ProbeHosts...), group.TLS12Hosts...), group.DomainSuffix...)
+		for _, host := range allHosts {
 			if !validHostname(host) {
 				return fmt.Errorf("ruleset: invalid canary host %q", host)
 			}
 		}
-		for _, host := range group.ProbeHosts {
+		for _, host := range append(append([]string{}, group.ProbeHosts...), group.TLS12Hosts...) {
 			if !MatchSuffix(host, group.DomainSuffix) {
 				return fmt.Errorf("ruleset: canary %q probe host %q is outside its suffixes", group.ID, host)
 			}

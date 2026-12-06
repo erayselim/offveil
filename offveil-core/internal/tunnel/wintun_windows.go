@@ -3,10 +3,48 @@
 package tunnel
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/capture"
+	"github.com/erayselim/offveil/offveil-core/internal/proc"
 )
+
+func closeOrphanTUN() {
+	_ = capture.CloseOrphanAdapter()
+}
+
+// waitTUNAdapterContext waits for the named Wintun adapter to appear while the
+// sing-box child is still alive. A child exit ends the wait immediately so the
+// startup retry loop can clean up and relaunch.
+func waitTUNAdapterContext(parent context.Context, iface string, timeout time.Duration, child *proc.Child) error {
+	if iface == "" {
+		iface = capture.AdapterName
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	for {
+		if child != nil && !child.Running() {
+			return fmt.Errorf("process exited before adapter appeared")
+		}
+		if _, err := capture.FindAdapterLUIDByName(iface); err == nil {
+			if child != nil && !child.Running() {
+				return fmt.Errorf("process exited before adapter appeared")
+			}
+			return nil
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 // ensureWintunBeside copies official wintun.dll next to sing-box.exe so the
 // child process can CreateAdapter (Windows LoadLibrary searches the exe dir).

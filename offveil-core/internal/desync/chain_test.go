@@ -13,12 +13,16 @@ import (
 func TestPassThroughFirstKeepsGlobalsAndAddsEmptyGroup(t *testing.T) {
 	s := Strategy{ID: "x", Args: []string{"--no-domain", "--timeout", "3", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}}
 	got := PassThroughFirst(s)
-	want := []string{"--no-domain", "--timeout", "3", "--auto", "torst,ssl_err", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}
+	want := []string{"--no-domain", "--timeout", "3", "--auto-mode", "1", "--auto", "torst,ssl_err", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}
 	if !reflect.DeepEqual(got.Args, want) || got.ID != "x+pass" || !IsPassThrough(got) || BaseID(got.ID) != "x" {
 		t.Fatalf("chain: %+v", got)
 	}
 	if again := PassThroughFirst(got); !reflect.DeepEqual(again, got) {
 		t.Fatalf("not idempotent: %+v", again)
+	}
+	stripped := StripPassThrough(got)
+	if !reflect.DeepEqual(stripped.Args, s.Args) || stripped.ID != s.ID || IsPassThrough(stripped) {
+		t.Fatalf("strip did not restore original: %+v", stripped)
 	}
 	if only := PassThroughFirst(Strategy{ID: "g", Args: []string{"--no-domain"}}); only.ID != "g" {
 		t.Fatalf("strategy without groups must stay as is: %+v", only)

@@ -4,9 +4,12 @@ package capture
 
 import (
 	"log/slog"
+	"time"
 
 	"golang.zx2c4.com/wintun"
 )
+
+const orphanTeardownWait = 3 * time.Second
 
 // AdapterPresent is true when a live adapter named AdapterName exists.
 func AdapterPresent() bool {
@@ -34,6 +37,10 @@ func CloseOrphanAdapter() error {
 	if err := adapter.Close(); err != nil {
 		return err
 	}
-	slog.Info("capture: orphan adapter closed", "name", AdapterName)
+	deadline := time.Now().Add(orphanTeardownWait)
+	for AdapterPresent() && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	slog.Info("capture: orphan adapter closed", "name", AdapterName, "still_present", AdapterPresent())
 	return nil
 }

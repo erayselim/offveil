@@ -303,6 +303,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 		return
 	}
 	var due []*groupState
+	var targets []groupProbeTarget
 	for _, g := range e.groups {
 		if len(g.Hosts) == 0 {
 			continue
@@ -312,6 +313,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 				continue
 			}
 			due = append(due, g)
+			targets = append(targets, probeTarget(g))
 		}
 	}
 	controls, ctx, probe := e.controlHostsLocked(), e.sessionContextLocked(), e.directProbe
@@ -319,7 +321,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 
 	ctx, cancel := context.WithTimeout(ctx, groupProbeBudget)
 	defer cancel()
-	groupResults := probeGroups(session, due)
+	groupResults := probeGroups(session, targets)
 	gatewayControls := probeHosts(session.ProbeTLS, controls)
 	offline := false
 	if !quorum(gatewayControls, controls) && probe != nil {
@@ -350,12 +352,12 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	stamp := now.UTC().Format(time.RFC3339)
 	var action func()
 	for _, g := range due {
-		sig, ok := groupResults[g.ID]
+		res, ok := groupResults[g.ID]
 		if !ok {
 			continue
 		}
-		g.Checked, g.Class, g.CheckedAt = true, string(sig.Class), stamp
-		if sig.Class == tunnel.FailOK {
+		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), stamp
+		if res.Class == tunnel.FailOK {
 			if g.Failures > 0 || g.Unreachable {
 				e.recordFailureLocked(diag.Failure{Component: "network", Event: "group_recovered", Target: g.ID})
 			}
@@ -404,13 +406,14 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 		return
 	}
 	g.LastEscalation = time.Now()
+	target := probeTarget(g)
 	e.mu.Unlock()
 	err := selective.SetGroupPath(ctx, id, tunnel.PathDesync)
-	sig := tunnel.FailSignal{Class: tunnel.FailConfig}
+	res := groupProbeResult{Class: tunnel.FailConfig}
 	if err == nil {
-		sig = session.ProbeTLS(g.Hosts[0])
+		res = probeGroup(session, target)
 	}
-	if err == nil && sig.Class != tunnel.FailOK {
+	if err == nil && res.Class != tunnel.FailOK {
 		_ = selective.SetGroupPath(ctx, id, tunnel.PathTunnel)
 	}
 	e.mu.Lock()
@@ -419,16 +422,18 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	if err == nil && sig.Class == tunnel.FailOK {
+	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class)
+	if err == nil && res.Class == tunnel.FailOK {
 		g.Path, g.OK, g.Failures, g.Unreachable = tunnel.PathDesync, true, 0, false
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_desync_restored", Target: id})
 	} else {
 		g.Unreachable = true
-		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(sig.Class)})
+		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(res.Class)})
 	}
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()
 	}
+	e.syncDNSQUICDropLocked()
 	e.refreshNetworkStatusLocked()
 	e.publishOperationLocked("")
 }

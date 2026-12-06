@@ -13,6 +13,26 @@ func ScanCandidates() []Strategy {
 	return []Strategy{
 		DefaultSafeStrategy(),
 		{
+			ID:   "byedpi:split2-tlsrec",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--tlsrec", "1+s"},
+			Note: "TLS record header split plus SNI record split (TLS 1.2 + TLS 1.3)",
+		},
+		{
+			ID:   "byedpi:split2-tlsrec-mid",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--tlsrec", "0+sm"},
+			Note: "TLS record header split plus middle-of-SNI record split",
+		},
+		{
+			ID:   "byedpi:split2-disorder",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--disorder", "3+s", "--mod-http", "h,d"},
+			Note: "TLS record header split plus SNI disorder and HTTP header mix",
+		},
+		{
+			ID:   "byedpi:split2-sni",
+			Args: []string{"--no-domain", "--timeout", "3", "--split", "2", "--split", "1+s", "--mod-http", "h,d"},
+			Note: "TLS record header split plus SNI split without TTL manipulation",
+		},
+		{
 			ID: "byedpi:split-disorder",
 			Args: []string{
 				"--no-domain",

@@ -52,6 +52,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.layer, e.layerReason, e.layerRetries, e.layerCleanup = "", "", 0, false
 	e.classification, e.lastClassify, e.reclassify = nil, time.Time{}, false
 	e.groupWork, e.monitorRound, e.tunnelTrials, e.attachTook = false, 0, nil, ""
+	e.lastRebuildFail = time.Time{}
 	e.targets = networkTargets("none", false)
 	stage := "job"
 	publish := func(next string) {

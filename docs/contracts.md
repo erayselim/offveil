@@ -148,20 +148,26 @@ over the physical interface. If every canary opens, only the DNS layer runs. If
 any canary is reset, dropped, throttled or tampered with, the TCP layer starts.
 DNS-only sessions re-measure every five minutes and after a network change.
 
-The TCP layer captures public IPv4 only. IPv4 TCP 80/443 goes to the local
-helper, whose first group leaves connections untouched; ByeDPI applies the
-strategy only after a reset, timeout or missing ServerHello and caches the
-destination. UDP and QUIC stay direct. Exclusions (game stores, OS updates,
-banks, government sites) always go direct.
+The TCP layer captures public IPv4 only. IPv4 TCP 80/443 and canary-group TCP
+go to the local helper, whose first group leaves connections untouched; with
+`--auto-mode 1` (`post_resp`), ByeDPI applies the strategy after a reset,
+timeout or missing ServerHello (including post-ServerHello resets) and caches
+the destination. General UDP and QUIC stay direct; QUIC is dropped for
+desync-only canary groups (and `h3` ALPN stripped in DNS) so clients use TCP,
+while tunneled groups carry their own UDP and QUIC. Exclusions (game stores, OS
+updates, banks, government sites) always go direct.
 
-Canary groups are probed through the gateway every 30 s (crisis groups every
-fifth round). Two failed rounds start a strategy scan aimed at that canary; a
-candidate must open the canary without breaking the controls and is verified on
-the real helper and gateway before it is kept. If no strategy works, that group
-alone moves to the tunnel. The tunnel is prepared off the lifecycle lock: WARP
-registration over the physical interface, then endpoint preflight across
-documented hosts and UDP ports. Group paths switch at runtime through sing-box
-selectors over a loopback API with a per-process secret; the TUN is not rebuilt.
+Canary groups are probed through the gateway every 30 s across all `probe_hosts`
+and any configured `tls12_hosts` pinned to TLS 1.2 (crisis groups every fifth
+round). Two failed rounds start a strategy scan aimed at that group's required
+hosts (including TLS 1.2); a candidate must open them without breaking the
+controls and is verified on the real helper and gateway before it is kept. If no
+strategy works, that group alone moves to the tunnel. The tunnel is prepared off
+the lifecycle lock: WARP registration over the physical interface, then endpoint
+preflight across documented hosts and UDP ports. Group paths switch at runtime
+through sing-box selectors (`tcp`, `udp`, and `quic`) over a loopback API with a
+per-process secret; the TUN is not rebuilt. Optional `groups[].failed_host` and
+`groups[].tls12_class` report only ruleset hostnames and failure classes.
 
 Failure classes distinguish timeout, EOF, reset, refused, certificate,
 configuration and other dial/probe failures. A handshake slower than three
@@ -172,9 +178,9 @@ seconds on an otherwise healthy line counts as throttling.
 ```json
 {
   "schema_version":3,
-  "version":8,
+  "version":9,
   "network":{"control_hosts":["www.cloudflare.com","www.microsoft.com","example.com"],"routes":[]},
-  "canaries":[{"id":"discord","label":"Discord","kind":"persistent","probe_hosts":["discord.com"],"domain_suffix":["discord.com"]}],
+  "canaries":[{"id":"discord","label":"Discord","kind":"persistent","probe_hosts":["discord.com","updates.discord.com","gateway.discord.gg"],"tls12_hosts":["updates.discord.com"],"domain_suffix":["discord.com","discord.gg"]}],
   "exclude":["steampowered.com"],
   "strategies":[{"id":"byedpi:fake-ttl4","platform":"windows","args":["--disorder","1","--fake","-1","--ttl","4"]}],
   "poison_ips":[]
@@ -197,11 +203,12 @@ remain available from immutable snapshots during startup/repair. Slow probes,
 strategy scans, tunnel preparation and component recovery run outside the
 lifecycle lock. Late sessions are closed rather than adopted.
 
-Before a gateway starts, core removes a stale `offveil` Wintun adapter. It then
-waits up to 20 s for the adapter while the gateway is alive; a gateway exit ends
-the wait at once and its log class is journaled. A network change on the same
-physical interface restarts only the helper (new source address) and
-re-measures; a different interface rebuilds the stack.
+Before a gateway starts, core removes a stale `offveil` Wintun adapter and waits
+for PnP teardown to settle. On Windows, gateway startup waits for both SOCKS and
+the adapter inside its retry loop so transient cold-start adapter errors retry
+before falling back. A network change on the same physical interface restarts
+only the helper (new source address) and re-measures; a different interface
+rebuilds the stack.
 
 Core uses kill-on-close child ownership and one Wait per process. Cleanup is
 best-effort in reverse ownership order: gateway and helper, resolver, capture,

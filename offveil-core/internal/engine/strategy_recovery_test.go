@@ -12,10 +12,17 @@ import (
 
 type desyncHostCheck struct {
 	*desync.FakeSession
-	check func(string) desync.FailSignal
+	check      func(string) desync.FailSignal
+	checkTLS12 func(string) desync.FailSignal
 }
 
 func (s *desyncHostCheck) ProbeTLS(host string) desync.FailSignal { return s.check(host) }
+func (s *desyncHostCheck) ProbeTLS12(host string) desync.FailSignal {
+	if s.checkTLS12 != nil {
+		return s.checkTLS12(host)
+	}
+	return s.check(host)
+}
 
 func localRecoveryEngine(t *testing.T) (*Engine, *gatewayFixture) {
 	t.Helper()
@@ -52,7 +59,7 @@ func TestStrategyRecoveryTargetsCanaryAndCachesBaseStrategy(t *testing.T) {
 		if cfg.ProbeHost != "" || cfg.ListenPort != 18080 {
 			t.Fatalf("unexpected adoption config: %+v", cfg)
 		}
-		return &desyncHostCheck{desync.NewFakeSession(desync.Info{Up: true, StrategyID: cfg.Strategy.ID}), func(host string) desync.FailSignal {
+		return &desyncHostCheck{FakeSession: desync.NewFakeSession(desync.Info{Up: true, StrategyID: cfg.Strategy.ID}), check: func(host string) desync.FailSignal {
 			checked.Add(1)
 			class := desync.FailOK
 			if host == testControls[0] {

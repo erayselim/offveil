@@ -17,6 +17,16 @@ import (
 // ProbeTLS connects to host:443 through the desync SOCKS and classifies the outcome.
 // Classification mirrors ByeDPI --auto triggers: torst → timeout|reset, ssl_err, ok.
 func (s *session) ProbeTLS(host string) FailSignal {
+	return s.probeTLSVersion(host, 0)
+}
+
+// ProbeTLS12 connects to host:443 through the desync SOCKS pinned to TLS 1.2
+// so DPI that inspects plaintext TLS 1.2 server certificates is detected.
+func (s *session) ProbeTLS12(host string) FailSignal {
+	return s.probeTLSVersion(host, tls.VersionTLS12)
+}
+
+func (s *session) probeTLSVersion(host string, maxVersion uint16) FailSignal {
 	at := time.Now().UTC()
 	sig := FailSignal{
 		Target:     host,
@@ -53,7 +63,7 @@ func (s *session) ProbeTLS(host string) FailSignal {
 		dialHost = addr.String()
 	}
 
-	err := tlsViaSOCKS(ctx, s.socks, dialHost, host)
+	err := tlsViaSOCKS(ctx, s.socks, dialHost, host, maxVersion)
 	if err == nil {
 		sig.Class = FailOK
 		s.recordProbe(sig)
@@ -66,7 +76,7 @@ func (s *session) ProbeTLS(host string) FailSignal {
 }
 
 // tlsViaSOCKS dials dialHost:443 via SOCKS; TLS SNI uses serverName (may differ when dialHost is an IP).
-func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) error {
+func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, maxVersion uint16) error {
 	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		return fmt.Errorf("socks dialer: %w", err)
@@ -95,6 +105,7 @@ func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string) er
 	cfg := &tls.Config{
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS12,
+		MaxVersion: maxVersion,
 	}
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {

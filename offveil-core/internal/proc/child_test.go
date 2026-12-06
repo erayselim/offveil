@@ -88,8 +88,13 @@ func TestTransientAdapterReasonsAreSpecificAndRedacted(t *testing.T) {
 		{"FATAL configure tun interface: Cannot create a file when that file already exists. token=secret", "adapter_exists"},
 		{"FATAL configure tun interface: Zaten var olan bir dosya oluşturulamaz.", "adapter_exists"},
 		{"create adapter: The device is being removed", "adapter_removing"},
+		{"create adapter: Aygıt kaldırılıyor", "adapter_removing"},
 		{"configure tun interface: The requested resource is in use", "adapter_busy"},
+		{"configure tun interface: İstenen kaynak kullanımda", "adapter_busy"},
+		{"create adapter: The wait operation timed out", "adapter_timeout"},
+		{"create adapter: İşlem zaman aşımı nedeniyle geri döndürüldü", "adapter_timeout"},
 		{"configure tun interface: Access is denied", "access_denied"},
+		{"configure tun interface: Erişim engellendi", "access_denied"},
 		{"dial tcp: The requested resource is in use token=secret", ""},
 	} {
 		if got := stderrReason(tc.stderr); got != tc.want {

@@ -121,6 +121,9 @@ func (s *session) Client() *DoHClient { return s.client }
 // SetIPv4Only changes the stub's AAAA policy while it serves.
 func (s *session) SetIPv4Only(on bool) { s.stub.SetIPv4Only(on) }
 
+// SetQUICDropSuffixes changes which suffixes strip h3 from HTTPS/SVCB answers.
+func (s *session) SetQUICDropSuffixes(suffixes []string) { s.stub.SetQUICDropSuffixes(suffixes) }
+
 func (s *session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,7 +157,7 @@ func (s *session) Close() error {
 
 	var first error
 	if nrpt != nil {
-		if err := nrpt.Close(); err != nil && first == nil {
+		if err := nrpt.Close(); err != nil {
 			first = err
 		}
 	}
@@ -174,10 +177,11 @@ func (s *session) Close() error {
 
 // FakeSession is an in-memory Session for unit tests.
 type FakeSession struct {
-	info     Info
-	client   *DoHClient
-	closed   atomic.Bool
-	ipv4Only atomic.Bool
+	info             Info
+	client           *DoHClient
+	closed           atomic.Bool
+	ipv4Only         atomic.Bool
+	quicDropSuffixes atomic.Pointer[[]string]
 }
 
 // NewFakeSession returns a no-op DNS session.
@@ -201,6 +205,25 @@ func (f *FakeSession) SetIPv4Only(on bool) { f.ipv4Only.Store(on) }
 
 // IPv4Only reports the last requested AAAA policy.
 func (f *FakeSession) IPv4Only() bool { return f.ipv4Only.Load() }
+
+// SetQUICDropSuffixes records the requested h3-strip suffix list for assertions.
+func (f *FakeSession) SetQUICDropSuffixes(suffixes []string) {
+	if len(suffixes) == 0 {
+		f.quicDropSuffixes.Store(nil)
+		return
+	}
+	cp := append([]string(nil), suffixes...)
+	f.quicDropSuffixes.Store(&cp)
+}
+
+// QUICDropSuffixes reports the last requested h3-strip suffix list.
+func (f *FakeSession) QUICDropSuffixes() []string {
+	ptr := f.quicDropSuffixes.Load()
+	if ptr == nil {
+		return nil
+	}
+	return append([]string(nil), (*ptr)...)
+}
 func (f *FakeSession) Close() error {
 	f.closed.Store(true)
 	return nil

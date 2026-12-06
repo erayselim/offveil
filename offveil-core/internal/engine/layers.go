@@ -26,11 +26,51 @@ const (
 )
 
 type ipv4OnlySetter interface{ SetIPv4Only(bool) }
+type quicDropSetter interface{ SetQUICDropSuffixes([]string) }
 
 func (e *Engine) setIPv4OnlyLocked(on bool) {
 	if setter, ok := e.dns.(ipv4OnlySetter); ok {
 		setter.SetIPv4Only(on)
 	}
+}
+
+func (e *Engine) canarySuffixesLocked() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range e.groups {
+		for _, s := range g.Suffixes {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) syncDNSQUICDropLocked() {
+	setter, ok := e.dns.(quicDropSetter)
+	if !ok {
+		return
+	}
+	if e.layer != layerSelective {
+		setter.SetQUICDropSuffixes(nil)
+		return
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range e.groups {
+		if g.Path != tunnel.PathDesync {
+			continue
+		}
+		for _, s := range g.Suffixes {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	setter.SetQUICDropSuffixes(out)
 }
 
 func (e *Engine) recordStartupFailuresLocked(err error) {
@@ -94,6 +134,7 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	tunCfg.ControlHosts, tunCfg.ControlQuorum = e.controlHostsLocked(), 2
 	tunCfg.TUNInterface, tunCfg.TUNAddress = capture.AdapterName, capture.TunIPv4
 	tunCfg.Groups, tunCfg.GroupPaths = e.groupRoutesLocked(), e.groupPathsLocked()
+	tunCfg.QuicRejectSuffixes = e.canarySuffixesLocked()
 	if e.rulesetSnap != nil {
 		tunCfg.ExcludeSuffixes = e.rulesetSnap.Doc.ExcludeSuffixes()
 	}
@@ -109,26 +150,12 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 		tunCfg.TunnelProvider, tunCfg.WARPProfile = e.tunnelConfig.TunnelProvider, e.tunnelConfig.WARPProfile
 	}
 	publish("tunnel")
-	e.cleanOrphanLocked()
-	session, err := e.startTunnel(tunCfg)
-	if err != nil || session == nil || !session.Info().Up {
-		if session != nil {
-			_ = session.Close()
-		}
-		e.recordStartupFailuresLocked(err)
-		if err == nil {
-			err = fmt.Errorf("gateway not ready")
-		}
-		e.recordFailureLocked(diag.Failure{Component: "engine", Event: "layer_failed", Stage: "gateway_startup", Class: failureClass(err)})
+	session, err := e.startAndAttachGatewayLocked(tunCfg, publish)
+	if err != nil {
 		e.stopLayer1Locked()
 		return err
 	}
 	e.tun, e.tunnelConfig = session, &tunCfg
-	publish("adapter_attach")
-	if err := e.attachLocked(session); err != nil {
-		e.stopLayer1Locked()
-		return fmt.Errorf("adapter readiness: %w", err)
-	}
 	info := session.Info()
 	e.tunnelInfo = &info
 	if !e.layerCleanup {
@@ -140,7 +167,63 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	}
 	e.layer, e.layerReason = layerSelective, ""
 	e.setIPv4OnlyLocked(true)
+	e.syncDNSQUICDropLocked()
 	return nil
+}
+
+func isTransientAttachReason(reason string) bool {
+	switch reason {
+	case "tun_setup", "adapter_exists", "adapter_removing", "adapter_busy", "adapter_timeout":
+		return true
+	}
+	return false
+}
+
+// startAndAttachGatewayLocked starts the gateway and waits for its adapter.
+// If the gateway exits during attach with a transient Wintun setup failure, it
+// cleans the orphan adapter and retries once before falling back to DNS-only.
+func (e *Engine) startAndAttachGatewayLocked(tunCfg tunnel.Config, publish func(string)) (tunnel.Session, error) {
+	ctx := e.sessionContextLocked()
+	for attempt := 1; attempt <= 2; attempt++ {
+		e.cleanOrphanLocked()
+		session, err := e.startTunnel(tunCfg)
+		if err != nil || session == nil || !session.Info().Up {
+			if session != nil {
+				_ = session.Close()
+			}
+			e.recordStartupFailuresLocked(err)
+			if err == nil {
+				err = fmt.Errorf("gateway not ready")
+			}
+			e.recordFailureLocked(diag.Failure{Component: "engine", Event: "layer_failed", Stage: "gateway_startup", Class: failureClass(err)})
+			return nil, err
+		}
+		publish("adapter_attach")
+		attachErr := e.attachLocked(session)
+		if attachErr == nil {
+			return session, nil
+		}
+		gatewayExited := !session.Info().Up
+		reason := ""
+		if s, ok := session.(tunnel.SelectiveSession); ok {
+			reason = s.StderrClass()
+		}
+		_ = session.Close()
+		if attempt == 1 && gatewayExited && isTransientAttachReason(reason) && ctx.Err() == nil {
+			e.cleanOrphanLocked()
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("adapter readiness: %w", ctx.Err())
+			case <-timer.C:
+			}
+			publish("tunnel")
+			continue
+		}
+		return nil, fmt.Errorf("adapter readiness: %w", attachErr)
+	}
+	return nil, fmt.Errorf("gateway not ready")
 }
 
 // stopLayer1Locked closes the gateway and helper; DNS stays up.
@@ -155,6 +238,9 @@ func (e *Engine) stopLayer1Locked() {
 	e.tunnelInfo, e.desyncInfo = nil, nil
 	e.tunnelConfig, e.desyncConfig = nil, nil
 	e.setIPv4OnlyLocked(false)
+	if setter, ok := e.dns.(quicDropSetter); ok {
+		setter.SetQUICDropSuffixes(nil)
+	}
 }
 
 // fallbackLocked keeps DNS protection when the TCP layer cannot start.

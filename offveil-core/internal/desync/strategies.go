@@ -26,8 +26,9 @@ func DefaultSafeStrategy() Strategy {
 			"--split", "1",
 			"--disorder", "3+s",
 			"--mod-http", "h,d",
-			// On timeout / RST after first request → TLS record split in SNI.
+			// On timeout / RST after ClientHello or ServerHello → TLS record header split + SNI record split.
 			"--auto", "torst",
+			"--split", "2",
 			"--tlsrec", "1+s",
 			// On ssl_err → Windows fake+disorder (README).
 			"--auto", "ssl_err",
@@ -50,8 +51,8 @@ func SafeStrategySet() []Strategy {
 		},
 		{
 			ID:   "byedpi:tlsrec-on-torst",
-			Args: []string{"--auto", "torst", "--tlsrec", "1+s"},
-			Note: "Fallback when timeout/RST after ClientHello",
+			Args: []string{"--auto", "torst", "--split", "2", "--tlsrec", "1+s"},
+			Note: "Fallback when timeout/RST after ClientHello or ServerHello",
 		},
 		{
 			ID:   "byedpi:fake-on-ssl-err",

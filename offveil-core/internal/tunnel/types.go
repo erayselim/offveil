@@ -225,5 +225,6 @@ type Session interface {
 	SocksAddr() string
 	ProviderID() ProviderID
 	ProbeTLS(host string) FailSignal
+	ProbeTLS12(host string) FailSignal
 	Close() error
 }

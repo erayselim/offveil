@@ -16,7 +16,7 @@ func TestDefaultSafeStrategyDarwinOmitsFakeTTL(t *testing.T) {
 	}
 	want := []string{
 		"--no-domain",
-		"--split", "1",
+		"--split", "2",
 		"--tlsrec", "1+s",
 		"--mod-http", "h,d",
 		"--auto", "torst",

@@ -112,9 +112,10 @@ func TestReprobeDetectedNetworkChangeStillRebuilds(t *testing.T) {
 	e.silentReprobe()
 	awaitBackground(t, started)
 	e.healMu.Lock()
+	healCount := e.healCount
 	e.healMu.Unlock()
-	if e.healCount != 1 {
-		t.Fatalf("already-observed change did not trigger rebuild: %d", e.healCount)
+	if healCount != 1 {
+		t.Fatalf("already-observed change did not trigger rebuild: %d", healCount)
 	}
 }
 

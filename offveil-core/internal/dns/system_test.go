@@ -159,7 +159,7 @@ func TestApplyAndRestoreSystemDNS(t *testing.T) {
 	if got := ctl.set["Wi-Fi"]; len(got) != 1 || got[0] != "192.168.1.1" {
 		t.Fatalf("wifi restore=%v", got)
 	}
-	if got := ctl.set["Ethernet"]; got != nil && len(got) != 0 {
+	if got := ctl.set["Ethernet"]; len(got) != 0 {
 		t.Fatalf("ethernet should be empty/DHCP, got %v", got)
 	}
 	got, err := LoadRestoreSnapshot()
@@ -183,7 +183,7 @@ func TestRestoreFlushesLeftoverStubWithoutSnapshot(t *testing.T) {
 	if !strings.Contains(detail, "flushed") {
 		t.Fatalf("detail=%s", detail)
 	}
-	if got := ctl.set["Wi-Fi"]; got != nil && len(got) != 0 {
+	if got := ctl.set["Wi-Fi"]; len(got) != 0 {
 		t.Fatalf("want empty, got %v", got)
 	}
 }

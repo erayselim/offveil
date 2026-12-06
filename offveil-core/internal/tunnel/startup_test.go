@@ -41,21 +41,27 @@ func TestTUNStartupRetriesOnlyTransientAdapterFailure(t *testing.T) {
 		want       int
 	}{
 		{"adapter-release", "Cannot create a file when that file already exists.", true, 2},
+		{"turkish-removing", "Aygıt kaldırılıyor.", true, 2},
+		{"turkish-busy", "İstenen kaynak kullanımda.", true, 2},
+		{"turkish-timeout", "İşlem zaman aşımı nedeniyle başarısız.", true, 2},
+		{"cold-tun-setup", "create adapter failed: Wintun driver not ready", true, 2},
 		{"permission", "Access is denied.", true, 1},
+		{"turkish-permission", "Erişim engellendi.", true, 1},
 		{"config", "invalid configuration", true, 1},
 		{"no-tun", "Cannot create a file when that file already exists.", false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			_, attempts, err := startWithTUNRetry(context.Background(), tc.enabled, func(context.Context) (*proc.Child, error) {
+			calls, cleanups := 0, 0
+			_, attempts, err := startWithTUNRetryHook(context.Background(), tc.enabled, func() { cleanups++ }, func(context.Context) (*proc.Child, error) {
 				calls++
 				if calls == 2 {
 					return nil, nil
 				}
 				return failedAdapterChild(t, tc.text)
 			})
-			if calls != tc.want || attempts != tc.want || (err == nil) != (tc.want == 2) {
-				t.Fatalf("calls=%d attempts=%d err=%v", calls, attempts, err)
+			wantCleanups := tc.want - 1
+			if calls != tc.want || attempts != tc.want || cleanups != wantCleanups || (err == nil) != (tc.want == 2) {
+				t.Fatalf("calls=%d attempts=%d cleanups=%d err=%v", calls, attempts, cleanups, err)
 			}
 		})
 	}

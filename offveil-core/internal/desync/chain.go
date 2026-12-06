@@ -16,8 +16,17 @@ const PassThroughSuffix = "+pass"
 // or on a missing ServerHello. ByeDPI reconnects and replays the request.
 const autoTriggers = "torst,ssl_err"
 
+// autoModePostResp enables ByeDPI post_resp (-L 1) so resets arriving after
+// ServerHello (e.g. plaintext TLS 1.2 server certificate inspection) still
+// advance to the next strategy group.
+const autoModePostResp = "1"
+
 // globalFlags are ByeDPI options that apply to the whole process, not a group.
-var globalFlags = map[string]bool{"--no-domain": false, "-N": false, "--timeout": true, "-T": true}
+var globalFlags = map[string]bool{
+	"--no-domain": false, "-N": false,
+	"--timeout": true, "-T": true,
+	"--auto-mode": true, "-L": true,
+}
 
 // PassThroughFirst inserts an empty first group. Detection relies on ByeDPI's
 // own triggers, so blocked destinations get the strategy on the same
@@ -44,8 +53,34 @@ func PassThroughFirst(s Strategy) Strategy {
 	if len(groups) == 0 {
 		return s
 	}
+	if !hasFlag(globals, "--auto-mode", "-L") {
+		globals = append(globals, "--auto-mode", autoModePostResp)
+	}
 	args := append(append(globals, "--auto", autoTriggers), groups...)
 	return Strategy{ID: s.ID + PassThroughSuffix, Args: args, Note: "pass-through first; " + s.Note}
+}
+
+// StripPassThrough removes the wrapper added by PassThroughFirst so cached
+// strategies stay canonical and rebuild identically on startup.
+func StripPassThrough(s Strategy) Strategy {
+	if !IsPassThrough(s) {
+		return s
+	}
+	args := make([]string, 0, len(s.Args))
+	strippedAuto := false
+	for i := 0; i < len(s.Args); i++ {
+		if !strippedAuto && s.Args[i] == "--auto-mode" && i+1 < len(s.Args) && s.Args[i+1] == autoModePostResp {
+			i++
+			continue
+		}
+		if !strippedAuto && s.Args[i] == "--auto" && i+1 < len(s.Args) && s.Args[i+1] == autoTriggers {
+			strippedAuto = true
+			i++
+			continue
+		}
+		args = append(args, s.Args[i])
+	}
+	return Strategy{ID: BaseID(s.ID), Args: args, Note: strings.TrimPrefix(s.Note, "pass-through first; ")}
 }
 
 // IsPassThrough reports whether s was built by PassThroughFirst.

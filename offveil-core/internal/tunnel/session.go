@@ -265,7 +265,8 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 		}
 	}
 
-	s.child, s.startupAttempts, err = startWithTUNRetry(startup, cfg.EnableTUN && runtime.GOOS == "windows", func(readiness context.Context) (*proc.Child, error) {
+	windowsTUN := cfg.EnableTUN && runtime.GOOS == "windows"
+	s.child, s.startupAttempts, err = startWithTUNRetryHook(startup, windowsTUN, closeOrphanTUN, func(readiness context.Context) (*proc.Child, error) {
 		// The process belongs to the protection session, not the readiness deadline.
 		cmd := exec.CommandContext(ctx, bin, "run", "-c", cfgPath)
 		stderr := &proc.TailBuffer{}
@@ -293,6 +294,19 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 			}
 			child.Close()
 			return child, fmt.Errorf("socks not ready: %w; stderr: %s", err, stderr.String())
+		}
+		if windowsTUN {
+			// socks-in binds before tun-in finishes cold-loading Wintun. Wait for
+			// the adapter inside the retry loop so a cold tun_setup exit retries
+			// automatically instead of returning a dying session.
+			if err := waitTUNAdapterContext(readiness, cfg.TUNInterface, tunAdapterTimeout, child); err != nil {
+				s.exitOrigin = "cleanup"
+				if !child.Running() {
+					s.exitOrigin = "natural"
+				}
+				child.Close()
+				return child, fmt.Errorf("tun adapter not ready: %w; stderr: %s", err, stderr.String())
+			}
 		}
 		return child, nil
 	})

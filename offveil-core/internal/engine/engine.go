@@ -147,9 +147,10 @@ type Engine struct {
 	groups         []*groupState
 	groupWork      bool
 	monitorRound   int
-	directProbe    DirectProbe
-	tunnelTrials   []tunnel.EndpointTrial
-	attachTook     string
+	directProbe     DirectProbe
+	tunnelTrials    []tunnel.EndpointTrial
+	attachTook      string
+	lastRebuildFail time.Time
 
 	forceLayer    func() bool
 	classify      ClassifyFunc

@@ -20,7 +20,7 @@ func TestClassifyDialErr(t *testing.T) {
 		{io.ErrUnexpectedEOF, FailReset},
 		{errors.New("read: connection reset by peer"), FailReset},
 		{errors.New("wsarecv: An existing connection was forcibly closed"), FailReset},
-		{&tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, FailSSLErr},
+		{tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, FailSSLErr},
 		{errors.New("tls: handshake failure"), FailSSLErr},
 		{&net.OpError{Op: "read", Err: timeoutErr{}}, FailTimeout},
 	}

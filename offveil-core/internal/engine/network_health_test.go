@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/capture"
 	"github.com/erayselim/offveil/offveil-core/internal/desync"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
@@ -294,5 +296,172 @@ func TestRetainedActiveSnapshotReportsCurrentProtectionOff(t *testing.T) {
 	in := e.diagnosticsInputLocked()
 	if !in.Cascade.Protection || in.System["protection_state"] != "off" || e.lastSupport.System["protection_state"] != "on" {
 		t.Fatal("retained snapshot mutated or misreported current protection")
+	}
+}
+
+func TestTLS12ResetEscalatesOnlyFailingGroupToTunnel(t *testing.T) {
+	e, _ := networkTestEngine(t)
+	doc := ruleset.Document{
+		Network: ruleset.NetworkPolicy{ControlHosts: testControls},
+		Canaries: []ruleset.CanaryGroup{
+			{
+				ID:           "discord",
+				Label:        "Discord",
+				Kind:         ruleset.CanaryPersistent,
+				ProbeHosts:   []string{"discord.com", "updates.discord.com", "gateway.discord.gg"},
+				TLS12Hosts:   []string{"updates.discord.com"},
+				DomainSuffix: []string{"discord.com", "discord.gg"},
+			},
+			{
+				ID:           "roblox",
+				Label:        "Roblox",
+				Kind:         ruleset.CanaryPersistent,
+				ProbeHosts:   []string{"www.roblox.com"},
+				TLS12Hosts:   []string{"www.roblox.com"},
+				DomainSuffix: []string{"roblox.com"},
+			},
+		},
+	}
+	snap := ruleset.Snapshot{Doc: doc}
+	e.rulesetSnap = &snap
+	e.initGroupsLocked(doc)
+	hostGroups := map[string]string{
+		"discord.com":         "discord",
+		"updates.discord.com": "discord",
+		"gateway.discord.gg":  "discord",
+		"www.roblox.com":      "roblox",
+	}
+	makeGateway := func(tunnelReady bool) *tunnel.FakeSession {
+		return tunnel.NewFakeSession(tunnel.Info{
+			Up: true, Healthy: true, Mode: "selective",
+			ProviderID: tunnel.ProviderDesync, TunnelAvailable: tunnelReady,
+			GroupPaths: map[string]string{"discord": tunnel.PathDesync, "roblox": tunnel.PathDesync},
+		}).WithHostGroups(hostGroups).
+			WithProbe(func(host, path string) tunnel.FailClass {
+				// TLS 1.3 passes on desync for every host.
+				return tunnel.FailOK
+			}).
+			WithProbeTLS12(func(host, path string) tunnel.FailClass {
+				// TLS 1.2 is reset on desync for updates.discord.com, passes on tunnel.
+				if host == "updates.discord.com" && path != tunnel.PathTunnel {
+					return tunnel.FailReset
+				}
+				return tunnel.FailOK
+			})
+	}
+	e.tun = makeGateway(false)
+	e.tunnelConfig = &tunnel.Config{
+		Selective:  true,
+		Context:    e.sessionContextLocked(),
+		Groups:     e.groupRoutesLocked(),
+		GroupPaths: e.groupPathsLocked(),
+	}
+	var scans []desync.ScanConfig
+	e.scanDesync = func(_ context.Context, cfg desync.ScanConfig) desync.ScanResult {
+		scans = append(scans, cfg)
+		return desync.ScanResult{Reason: "exhausted"}
+	}
+	e.prepareTunnel = func(context.Context, tunnel.Config, string) (tunnel.ProviderID, *tunnel.WARPProfile, []tunnel.EndpointTrial, error) {
+		return tunnel.ProviderWARP, &tunnel.WARPProfile{EndpointIPv4: "162.159.192.1:2408"}, nil, nil
+	}
+	next := makeGateway(true)
+	var rebuiltCfg tunnel.Config
+	e.startTunnel = func(cfg tunnel.Config) (tunnel.Session, error) {
+		rebuiltCfg = cfg
+		for id, path := range cfg.GroupPaths {
+			_ = next.SetGroupPath(context.Background(), id, path)
+		}
+		return next, nil
+	}
+	now := time.Now()
+	round(e, now)
+	if g := e.groupLocked("discord"); g.OK || g.FailedHost != "updates.discord.com" || g.TLS12Class != "reset" {
+		t.Fatalf("TLS 1.2 failure not captured: %+v", g)
+	}
+	round(e, now.Add(networkCheckInterval))
+	if len(scans) != 1 || len(scans[0].RequiredTLS12) != 1 || scans[0].RequiredTLS12[0] != "updates.discord.com" {
+		t.Fatalf("scan did not require TLS 1.2 host: %+v", scans)
+	}
+	round(e, now.Add(2*networkCheckInterval))
+	if rebuiltCfg.GroupPaths["discord"] != tunnel.PathTunnel || rebuiltCfg.GroupPaths["roblox"] != tunnel.PathDesync {
+		t.Fatalf("only discord should escalate: %+v", rebuiltCfg.GroupPaths)
+	}
+	dg := e.groupLocked("discord")
+	rg := e.groupLocked("roblox")
+	if dg.Path != tunnel.PathTunnel || !dg.OK || dg.TLS12Class != "ok" || dg.FailedHost != "" {
+		t.Fatalf("discord after escalation: %+v", dg)
+	}
+	if rg.Path != tunnel.PathDesync || !rg.OK || rg.TLS12Class != "ok" {
+		t.Fatalf("roblox should remain on desync: %+v", rg)
+	}
+}
+
+type flakyAttachCapture struct {
+	*capture.FakeSession
+	onAttach func(name string) error
+}
+
+func (f *flakyAttachCapture) AttachAdapter(name string) error {
+	if f.onAttach != nil {
+		return f.onAttach(name)
+	}
+	return f.FakeSession.AttachAdapter(name)
+}
+
+func TestColdStartTUNSetupExitRetriesWithoutDNSFallback(t *testing.T) {
+	e, _ := networkTestEngine(t)
+	e.tun, e.des, e.tunnelConfig, e.desyncConfig = nil, nil, nil, nil
+	e.layer, e.layerReason = "", ""
+	dnsFake := offdns.NewFakeSession(offdns.Info{ListenAddr: "127.0.0.1:53"})
+	e.dns = dnsFake
+
+	var orphanCleanups atomic.Int32
+	e.closeOrphan = func() error {
+		orphanCleanups.Add(1)
+		return nil
+	}
+	var tunnelStarts atomic.Int32
+	var firstGW *tunnel.FakeSession
+	e.startDesync = func(desync.Config) (desync.Session, error) {
+		return desync.NewFakeSession(desync.Info{}), nil
+	}
+	e.startTunnel = func(cfg tunnel.Config) (tunnel.Session, error) {
+		n := tunnelStarts.Add(1)
+		if n == 1 {
+			firstGW = tunnel.NewFakeSession(tunnel.Info{
+				Up:          true,
+				ProviderID:  tunnel.ProviderDesync,
+				StderrClass: "tun_setup",
+			})
+			return firstGW, nil
+		}
+		return newGatewayFixture(false), nil
+	}
+	e.cap = &flakyAttachCapture{
+		FakeSession: capture.NewFakeSession(capture.Info{}),
+		onAttach: func(name string) error {
+			if tunnelStarts.Load() == 1 && firstGW != nil {
+				// Simulate sing-box exiting with tun_setup during cold Wintun load.
+				_ = firstGW.Close()
+				return errors.New("adapter not yet present")
+			}
+			return nil
+		},
+	}
+
+	e.mu.Lock()
+	err := e.startLayer1Locked(nil)
+	layer := e.layer
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("cold-start transient tun_setup should recover via retry, got: %v", err)
+	}
+	if layer != layerSelective || tunnelStarts.Load() != 2 || orphanCleanups.Load() < 2 {
+		t.Fatalf("expected selective after 2 starts with orphan cleanup, got layer=%s starts=%d cleanups=%d",
+			layer, tunnelStarts.Load(), orphanCleanups.Load())
+	}
+	if !dnsFake.IPv4Only() || len(dnsFake.QUICDropSuffixes()) == 0 {
+		t.Fatalf("expected ipv4-only and QUIC h3-drop suffixes active: ipv4=%v suffixes=%v",
+			dnsFake.IPv4Only(), dnsFake.QUICDropSuffixes())
 	}
 }

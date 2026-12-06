@@ -14,10 +14,17 @@ import (
 
 type hostTrialSession struct {
 	*desync.FakeSession
-	check func(string) desync.FailSignal
+	check      func(string) desync.FailSignal
+	checkTLS12 func(string) desync.FailSignal
 }
 
 func (s *hostTrialSession) ProbeTLS(host string) desync.FailSignal { return s.check(host) }
+func (s *hostTrialSession) ProbeTLS12(host string) desync.FailSignal {
+	if s.checkTLS12 != nil {
+		return s.checkTLS12(host)
+	}
+	return s.check(host)
+}
 
 func TestScanRejectsStrategyThatBreaksAnAlreadyWorkingTarget(t *testing.T) {
 	var mu sync.Mutex
@@ -40,7 +47,7 @@ func TestScanRejectsStrategyThatBreaksAnAlreadyWorkingTarget(t *testing.T) {
 			mu.Lock()
 			trials = append(trials, base)
 			mu.Unlock()
-			return &hostTrialSession{base, func(host string) desync.FailSignal {
+			return &hostTrialSession{FakeSession: base, check: func(host string) desync.FailSignal {
 				mu.Lock()
 				hosts = append(hosts, host)
 				mu.Unlock()
@@ -67,7 +74,7 @@ func TestScanIndependentQuorumSurvivesOneStalledControl(t *testing.T) {
 		Host: "a.control.test", VerifyHosts: []string{"a.control.test", "b.control.test", "unavailable.control.test"}, VerifyQuorum: 2,
 		Timeout: time.Second, PerStrategy: 40 * time.Millisecond, Candidates: []desync.Strategy{{ID: "fixture", Args: []string{"--split", "1"}}},
 		Start: func(cfg desync.Config) (desync.Session, error) {
-			return &hostTrialSession{desync.NewFakeSession(desync.Info{Up: true}), func(host string) desync.FailSignal {
+			return &hostTrialSession{FakeSession: desync.NewFakeSession(desync.Info{Up: true}), check: func(host string) desync.FailSignal {
 				class := desync.FailOK
 				if host == "unavailable.control.test" {
 					<-cfg.Context.Done()
@@ -95,7 +102,7 @@ func TestScanSlowFirstCandidateCannotStarveWorkingAlternative(t *testing.T) {
 			}
 			base := desync.NewFakeSession(desync.Info{StrategyID: cfg.Strategy.ID})
 			trials.Store(cfg.Strategy.ID, base)
-			return &hostTrialSession{base, func(host string) desync.FailSignal {
+			return &hostTrialSession{FakeSession: base, check: func(host string) desync.FailSignal {
 				defer active.Add(-1)
 				if cfg.Strategy.ID == "slow" {
 					close(blocked)
@@ -126,7 +133,7 @@ func TestScanSharesDeadlineAcrossConcurrentTargetChecks(t *testing.T) {
 		Timeout: time.Second, PerStrategy: time.Second,
 		Candidates: []desync.Strategy{{ID: "all", Args: []string{"--split", "1"}}},
 		Start: func(cfg desync.Config) (desync.Session, error) {
-			return &hostTrialSession{desync.NewFakeSession(desync.Info{}), func(host string) desync.FailSignal {
+			return &hostTrialSession{FakeSession: desync.NewFakeSession(desync.Info{}), check: func(host string) desync.FailSignal {
 				if entered.Add(1) == 3 {
 					close(all)
 				}
@@ -151,7 +158,7 @@ func TestScanCancellationRejectsLateSuccess(t *testing.T) {
 	res := desync.Scan(ctx, desync.ScanConfig{
 		Host: "modern.example.test", Candidates: []desync.Strategy{{ID: "late", Args: []string{"--split", "1"}}},
 		Start: func(cfg desync.Config) (desync.Session, error) {
-			return &hostTrialSession{base, func(host string) desync.FailSignal {
+			return &hostTrialSession{FakeSession: base, check: func(host string) desync.FailSignal {
 				cancel()
 				return desync.FailSignal{Target: host, Class: desync.FailOK}
 			}}, nil
@@ -301,6 +308,9 @@ type probeClassSession struct {
 func (p *probeClassSession) ProbeTLS(host string) desync.FailSignal {
 	return desync.FailSignal{Target: host, Class: p.class, StrategyID: p.StrategyID()}
 }
+func (p *probeClassSession) ProbeTLS12(host string) desync.FailSignal {
+	return p.ProbeTLS(host)
+}
 
 type slowFailSession struct {
 	id string
@@ -315,4 +325,38 @@ func (s *slowFailSession) ProbeTLS(host string) desync.FailSignal {
 	time.Sleep(40 * time.Millisecond)
 	return desync.FailSignal{Target: host, Class: desync.FailTimeout, StrategyID: s.id}
 }
+func (s *slowFailSession) ProbeTLS12(host string) desync.FailSignal {
+	return s.ProbeTLS(host)
+}
 func (s *slowFailSession) Close() error { return nil }
+
+func TestScanRequiresTLS12WhenConfigured(t *testing.T) {
+	res := desync.Scan(context.Background(), desync.ScanConfig{
+		Required:      []string{"chat.test", "updates.chat.test"},
+		RequiredTLS12: []string{"updates.chat.test"},
+		VerifyHosts:   []string{"a.control.test", "b.control.test"},
+		VerifyQuorum:  2,
+		Concurrency:   1,
+		Candidates: []desync.Strategy{
+			{ID: "tls13-only", Args: []string{"--split", "1"}},
+			{ID: "tls12-ok", Args: []string{"--split", "2", "--tlsrec", "1+s"}},
+		},
+		Start: func(cfg desync.Config) (desync.Session, error) {
+			return &hostTrialSession{
+				FakeSession: desync.NewFakeSession(desync.Info{StrategyID: cfg.Strategy.ID}),
+				check: func(host string) desync.FailSignal {
+					return desync.FailSignal{Target: host, Class: desync.FailOK}
+				},
+				checkTLS12: func(host string) desync.FailSignal {
+					if cfg.Strategy.ID == "tls13-only" {
+						return desync.FailSignal{Target: host, Class: desync.FailReset}
+					}
+					return desync.FailSignal{Target: host, Class: desync.FailOK}
+				},
+			}, nil
+		},
+	})
+	if !res.OK || res.Strategy.ID != "tls12-ok" || len(res.Tried) != 2 {
+		t.Fatalf("TLS 1.2 requirement not enforced: %+v", res)
+	}
+}

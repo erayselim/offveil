@@ -156,7 +156,8 @@ func TestNativeSelectorSwitchKeepsGatewayRunning(t *testing.T) {
 	warp.EndpointIPv4 = "127.0.0.1:9"
 	cfg := Config{Selective: true, BinaryPath: bin, DataDir: t.TempDir(), ListenIP: "127.0.0.1", ListenPort: 18197,
 		DesyncSOCKS: "127.0.0.1:18198", DNSAddress: "", TunnelProvider: ProviderWARP, WARPProfile: warp,
-		Groups: []GroupRoute{{ID: "chat", DomainSuffix: []string{"chat.test"}}}}
+		Groups:             []GroupRoute{{ID: "chat", DomainSuffix: []string{"chat.test"}}},
+		QuicRejectSuffixes: []string{"chat.test"}}
 	s, err := Start(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +183,82 @@ func TestNativeSelectorSwitchKeepsGatewayRunning(t *testing.T) {
 	}
 }
 
+func TestSelectiveConfigQuicSelectorsAndNon443GroupTCP(t *testing.T) {
+	t.Run("local-only", func(t *testing.T) {
+		p := selectiveParams(nil)
+		p.QuicRejectSuffixes = []string{"chat.test", "news.test"}
+		build, err := BuildSingBox(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := decodeConfig(t, build.JSON)
+		rules := cfg["route"].(map[string]any)["rules"].([]any)
+		var sawQuicReject, sawGroupTCP bool
+		for _, r := range rules {
+			rule := r.(map[string]any)
+			if rule["protocol"] == "quic" && rule["action"] == "reject" && rule["method"] == "drop" {
+				sawQuicReject = true
+			}
+			if reflect.DeepEqual(rule["domain_suffix"], []any{"chat.test"}) && rule["network"] == "tcp" && rule["outbound"] == PathDesync {
+				sawGroupTCP = true
+			}
+		}
+		if !sawQuicReject || !sawGroupTCP {
+			t.Fatalf("local config missing selective QUIC reject (%v) or non-443 group TCP (%v)", sawQuicReject, sawGroupTCP)
+		}
+	})
+
+	t.Run("with-tunnel", func(t *testing.T) {
+		p := selectiveParams(selectiveTestWARP(t))
+		p.QuicRejectSuffixes = []string{"chat.test", "news.test"}
+		build, err := BuildSingBox(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := decodeConfig(t, build.JSON)
+		var sawBlock bool
+		selectors := map[string]map[string]any{}
+		for _, o := range cfg["outbounds"].([]any) {
+			m := o.(map[string]any)
+			if m["type"] == "block" && m["tag"] == quicDropTag {
+				sawBlock = true
+			}
+			if m["type"] == "selector" {
+				selectors[m["tag"].(string)] = m
+			}
+		}
+		if !sawBlock {
+			t.Fatal("missing quic-drop block outbound")
+		}
+		if sel := selectors["sel-chat-quic"]; sel == nil || sel["default"] != quicDropTag {
+			t.Fatalf("desync group QUIC selector must default to quic-drop: %+v", sel)
+		}
+		if sel := selectors["sel-news-quic"]; sel == nil || sel["default"] != PathTunnel {
+			t.Fatalf("tunneled group QUIC selector must default to tunnel: %+v", sel)
+		}
+		rules := cfg["route"].(map[string]any)["rules"].([]any)
+		excludeAt, chatQuicAt, chatUDPAt := -1, -1, -1
+		for i, r := range rules {
+			rule := r.(map[string]any)
+			if reflect.DeepEqual(rule["domain_suffix"], []any{"games.test"}) && rule["outbound"] == "direct" {
+				excludeAt = i
+			}
+			if rule["protocol"] == "quic" && rule["outbound"] == "sel-chat-quic" {
+				chatQuicAt = i
+			}
+			if rule["network"] == "udp" && rule["outbound"] == "sel-chat-udp" {
+				chatUDPAt = i
+			}
+			if rule["protocol"] == "quic" && rule["action"] == "reject" {
+				t.Fatalf("group QUIC must route via selector rather than static reject: %+v", rule)
+			}
+		}
+		if excludeAt < 0 || chatQuicAt <= excludeAt || chatUDPAt <= chatQuicAt {
+			t.Fatalf("rule order invalid: exclude=%d quic=%d udp=%d", excludeAt, chatQuicAt, chatUDPAt)
+		}
+	})
+}
+
 func TestNativeSelectiveConfig(t *testing.T) {
 	bin := os.Getenv("OFFVEIL_SINGBOX_TEST")
 	if bin == "" {
@@ -190,7 +267,7 @@ func TestNativeSelectiveConfig(t *testing.T) {
 	for name, warp := range map[string]*WARPProfile{"local": nil, "with-tunnel": selectiveTestWARP(t)} {
 		t.Run(name, func(t *testing.T) {
 			p := selectiveParams(warp)
-			p.QuicRejectSuffixes = []string{"news.test"}
+			p.QuicRejectSuffixes = []string{"chat.test", "news.test"}
 			build, err := BuildSingBox(p)
 			if err != nil {
 				t.Fatal(err)

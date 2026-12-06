@@ -21,11 +21,12 @@ type Stub struct {
 	udpServer *mdns.Server
 	tcpServer *mdns.Server
 
-	queries        atomic.Uint64
-	fallbacks      atomic.Uint64
-	ipv4Only       atomic.Bool
-	lastPoisonID   atomic.Value // string
-	lastPoisonHost atomic.Value // string
+	queries          atomic.Uint64
+	fallbacks        atomic.Uint64
+	ipv4Only         atomic.Bool
+	quicDropSuffixes atomic.Pointer[[]string]
+	lastPoisonID     atomic.Value // string
+	lastPoisonHost   atomic.Value // string
 }
 
 // NewStub creates a DoH-backed stub (not yet listening).
@@ -89,7 +90,7 @@ func (s *Stub) Serve(addr string, udp net.PacketConn, tcp net.Listener) error {
 func (s *Stub) Shutdown() error {
 	var first error
 	if s.udpServer != nil {
-		if err := s.udpServer.Shutdown(); err != nil && first == nil {
+		if err := s.udpServer.Shutdown(); err != nil {
 			first = err
 		}
 	}
@@ -112,6 +113,81 @@ func (s *Stub) SetIPv4Only(on bool) { s.ipv4Only.Store(on) }
 
 // IPv4Only reports the current AAAA policy.
 func (s *Stub) IPv4Only() bool { return s.ipv4Only.Load() }
+
+// SetQUICDropSuffixes removes HTTP/3 (h3) ALPN advertisements from HTTPS/SVCB
+// answers for listed suffixes so clients immediately use TCP/443 instead of
+// attempting blocked QUIC first.
+func (s *Stub) SetQUICDropSuffixes(suffixes []string) {
+	if len(suffixes) == 0 {
+		s.quicDropSuffixes.Store(nil)
+		return
+	}
+	norm := make([]string, 0, len(suffixes))
+	for _, raw := range suffixes {
+		v := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
+		v = strings.TrimPrefix(v, "*.")
+		v = strings.TrimLeft(v, ".")
+		if v != "" {
+			norm = append(norm, v)
+		}
+	}
+	if len(norm) == 0 {
+		s.quicDropSuffixes.Store(nil)
+		return
+	}
+	s.quicDropSuffixes.Store(&norm)
+}
+
+func (s *Stub) shouldDropH3(qname string) bool {
+	ptr := s.quicDropSuffixes.Load()
+	if ptr == nil || len(*ptr) == 0 {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
+	if host == "" {
+		return false
+	}
+	for _, suffix := range *ptr {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripH3ALPN(answer []mdns.RR) {
+	for _, rr := range answer {
+		var values *[]mdns.SVCBKeyValue
+		switch record := rr.(type) {
+		case *mdns.HTTPS:
+			values = &record.Value
+		case *mdns.SVCB:
+			values = &record.Value
+		default:
+			continue
+		}
+		kept := (*values)[:0]
+		for _, value := range *values {
+			alpn, ok := value.(*mdns.SVCBAlpn)
+			if !ok {
+				kept = append(kept, value)
+				continue
+			}
+			filtered := make([]string, 0, len(alpn.Alpn))
+			for _, proto := range alpn.Alpn {
+				low := strings.ToLower(proto)
+				if low == "h3" || strings.HasPrefix(low, "h3-") {
+					continue
+				}
+				filtered = append(filtered, proto)
+			}
+			if len(filtered) > 0 {
+				kept = append(kept, &mdns.SVCBAlpn{Alpn: filtered})
+			}
+		}
+		*values = kept
+	}
+}
 
 func stripIPv6Hints(answer []mdns.RR) {
 	for _, rr := range answer {
@@ -192,6 +268,9 @@ func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
 	out.Answer = clean
 	if s.ipv4Only.Load() {
 		stripIPv6Hints(out.Answer)
+	}
+	if s.shouldDropH3(q.Name) {
+		stripH3ALPN(out.Answer)
 	}
 	if poisoned {
 		s.lastPoisonID.Store(poisonID)

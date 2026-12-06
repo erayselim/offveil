@@ -11,10 +11,12 @@ import (
 )
 
 // Group paths. TCP of a group follows desync or tunnel; its UDP follows
-// direct or tunnel. Other traffic never enters the tunnel.
+// direct or tunnel; QUIC on desync-only groups can be dropped so clients fall
+// back to TCP while tunneled groups carry QUIC through the tunnel.
 const (
-	PathDesync = "desync"
-	PathTunnel = "tunnel"
+	PathDesync  = "desync"
+	PathTunnel  = "tunnel"
+	quicDropTag = "quic-drop"
 )
 
 // GroupRoute is a canary group's routing scope.
@@ -34,6 +36,48 @@ func selectiveExclusions(p BuildParams) []string {
 	for _, raw := range networkRouteExclusions(p) {
 		if prefix, err := netip.ParsePrefix(raw); err == nil && prefix.Addr().Is4() {
 			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+func suffixMatch(host, suffix string) bool {
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), ".")
+	suffix = strings.Trim(strings.ToLower(strings.TrimSpace(suffix)), ".")
+	return host != "" && suffix != "" && (host == suffix || strings.HasSuffix(host, "."+suffix))
+}
+
+func groupHasQuicReject(group GroupRoute, suffixes []string) bool {
+	if len(suffixes) == 0 || len(group.DomainSuffix) == 0 {
+		return false
+	}
+	for _, gs := range group.DomainSuffix {
+		for _, qs := range suffixes {
+			if suffixMatch(gs, qs) || suffixMatch(qs, gs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func suffixesOutsideGroups(suffixes []string, groups []GroupRoute) []string {
+	var out []string
+	for _, qs := range suffixes {
+		covered := false
+		for _, g := range groups {
+			for _, gs := range g.DomainSuffix {
+				if suffixMatch(qs, gs) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				break
+			}
+		}
+		if !covered {
+			out = append(out, qs)
 		}
 	}
 	return out
@@ -87,29 +131,56 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 	if len(p.ExcludeSuffixes) > 0 {
 		rules = append(rules, map[string]any{"domain_suffix": p.ExcludeSuffixes, "outbound": "direct"})
 	}
-	if len(p.QuicRejectSuffixes) > 0 {
-		quic := udp.QuicRejectRule()
-		quic["domain_suffix"] = p.QuicRejectSuffixes
-		rules = append(rules, quic)
-	}
 	var selectors []any
+	var extraOutbounds []any
 	if remote {
+		needQuicDrop := false
 		for _, group := range p.Groups {
 			if group.ID == "" || len(group.DomainSuffix) == 0 {
 				continue
 			}
-			tcpDefault, udpDefault := PathDesync, "direct"
+			tcpDefault, udpDefault, quicDefault := PathDesync, "direct", quicDropTag
 			if p.GroupPaths[group.ID] == PathTunnel {
-				tcpDefault, udpDefault = PathTunnel, PathTunnel
+				tcpDefault, udpDefault, quicDefault = PathTunnel, PathTunnel, PathTunnel
 			}
 			selectors = append(selectors,
 				map[string]any{"type": "selector", "tag": selectorTag(group.ID, "tcp"), "outbounds": []string{PathDesync, PathTunnel},
 					"default": tcpDefault, "interrupt_exist_connections": true},
 				map[string]any{"type": "selector", "tag": selectorTag(group.ID, "udp"), "outbounds": []string{"direct", PathTunnel},
 					"default": udpDefault, "interrupt_exist_connections": true})
+			if groupHasQuicReject(group, p.QuicRejectSuffixes) {
+				needQuicDrop = true
+				selectors = append(selectors,
+					map[string]any{"type": "selector", "tag": selectorTag(group.ID, "quic"), "outbounds": []string{quicDropTag, PathTunnel},
+						"default": quicDefault, "interrupt_exist_connections": true})
+				rules = append(rules,
+					map[string]any{"protocol": "quic", "domain_suffix": group.DomainSuffix, "outbound": selectorTag(group.ID, "quic")})
+			}
 			rules = append(rules,
 				map[string]any{"domain_suffix": group.DomainSuffix, "network": "tcp", "outbound": selectorTag(group.ID, "tcp")},
 				map[string]any{"domain_suffix": group.DomainSuffix, "network": "udp", "outbound": selectorTag(group.ID, "udp")})
+		}
+		if needQuicDrop {
+			extraOutbounds = append(extraOutbounds, map[string]any{"type": "block", "tag": quicDropTag})
+		}
+		if extraQuic := suffixesOutsideGroups(p.QuicRejectSuffixes, p.Groups); len(extraQuic) > 0 {
+			quic := udp.QuicRejectRule()
+			quic["domain_suffix"] = extraQuic
+			rules = append(rules, quic)
+		}
+	} else {
+		if len(p.QuicRejectSuffixes) > 0 {
+			quic := udp.QuicRejectRule()
+			quic["domain_suffix"] = p.QuicRejectSuffixes
+			rules = append(rules, quic)
+		}
+		for _, group := range p.Groups {
+			if group.ID == "" || len(group.DomainSuffix) == 0 {
+				continue
+			}
+			// Route canary group TCP (including non-443 TLS signaling ports)
+			// through desync consistently with the remote-selector topology.
+			rules = append(rules, map[string]any{"domain_suffix": group.DomainSuffix, "network": "tcp", "outbound": PathDesync})
 		}
 	}
 	rules = append(rules, map[string]any{"ip_version": 4, "network": "tcp", "port": []int{80, 443}, "outbound": PathDesync})
@@ -130,11 +201,13 @@ func buildSelectiveConfig(p BuildParams) (*SingBoxBuild, error) {
 		}
 		dnsServer = map[string]any{"type": "tcp", "tag": "bootstrap", "server": addr.String(), "server_port": port}
 	}
+	outbounds := append([]any{direct}, extraOutbounds...)
+	outbounds = append(outbounds, selectors...)
 	cfg := map[string]any{
 		"log":       map[string]any{"level": "warn", "timestamp": true},
 		"dns":       map[string]any{"servers": []any{dnsServer}, "final": "bootstrap", "strategy": "ipv4_only"},
 		"inbounds":  inbounds,
-		"outbounds": append([]any{direct}, selectors...),
+		"outbounds": outbounds,
 		"route":     map[string]any{"auto_detect_interface": true, "default_domain_resolver": "bootstrap", "final": "direct", "rules": rules},
 	}
 	prependDesyncOutbound(cfg, p)

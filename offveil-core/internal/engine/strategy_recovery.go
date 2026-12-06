@@ -9,7 +9,21 @@ import (
 )
 
 func (e *Engine) strategyScopeLocked() string {
-	return "network-v3|" + e.policy.ASN() + "|" + e.policy.Fingerprint() + "|tls"
+	return "network-v4|" + e.policy.ASN() + "|" + e.policy.Fingerprint() + "|tls"
+}
+
+func helperHostsPass(session desync.Session, hosts, tls12Hosts []string) bool {
+	for _, host := range hosts {
+		if session.ProbeTLS(host).Class != desync.FailOK {
+			return false
+		}
+	}
+	for _, host := range tls12Hosts {
+		if session.ProbeTLS12(host).Class != desync.FailOK {
+			return false
+		}
+	}
+	return true
 }
 
 func helperControlQuorum(session desync.Session, hosts []string) bool {
@@ -55,7 +69,9 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		return
 	}
 	hosts := e.controlHostsLocked()
-	target := g.Hosts[0]
+	required := append([]string(nil), g.Hosts...)
+	requiredTLS12 := append([]string(nil), g.TLS12Hosts...)
+	target := probeTarget(g)
 	original, dataplane, cfg := e.des, e.tun, *e.desyncConfig
 	ctx, start, scan := e.sessionContextLocked(), e.startDesync, e.scanDesync
 	if start == nil {
@@ -70,7 +86,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	e.publishOperationLocked("desync_scan")
 	e.mu.Unlock()
 	result := scan(ctx, desync.ScanConfig{
-		Required: []string{target}, VerifyHosts: hosts, VerifyQuorum: 2, PassThroughFirst: true, Candidates: candidates,
+		Required: required, RequiredTLS12: requiredTLS12, VerifyHosts: hosts, VerifyQuorum: 2, PassThroughFirst: true, Candidates: candidates,
 		Timeout: desync.ScanEnvTimeout(), SkipIDs: map[string]struct{}{desync.BaseID(cfg.Strategy.ID): {}},
 		Start: desync.StartFunc(start), Resolve: cfg.Resolve, AssignJob: cfg.AssignJob,
 		BinaryPath: cfg.BinaryPath, ConnIP: cfg.ConnIP, BindInterface: cfg.BindInterface,
@@ -115,9 +131,13 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	e.mu.Unlock()
 	next, err := start(winner)
 	verified := err == nil && next != nil && next.Info().Up && ctx.Err() == nil
+	var gatewayCheck groupProbeResult
 	if verified {
-		verified = next.ProbeTLS(target).Class == desync.FailOK && helperControlQuorum(next, hosts) &&
-			dataplane.ProbeTLS(target).Class == tunnel.FailOK
+		verified = helperHostsPass(next, required, requiredTLS12) && helperControlQuorum(next, hosts)
+		if verified {
+			gatewayCheck = probeGroup(dataplane, target)
+			verified = gatewayCheck.Class == tunnel.FailOK
+		}
 	}
 	e.mu.Lock()
 	if !e.currentSessionLocked(generation) || ctx.Err() != nil || e.tun != dataplane {
@@ -136,6 +156,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 			_ = e.strategyStore.Put(e.strategyScopeLocked(), strategyForCache(winner.Strategy), "canary:"+groupID)
 		}
 		g.OK, g.Failures, g.Unreachable = true, 0, false
+		g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = string(gatewayCheck.Class), "", "", string(gatewayCheck.TLS12Class)
 		e.strategySwitching, e.desyncScan = false, nil
 		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "strategy_recovered", Strategy: winner.Strategy.ID, Target: groupID})
 		e.refreshNetworkStatusLocked()
@@ -174,14 +195,5 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 // strategyForCache stores the candidate itself; startup re-applies the
 // pass-through-first wrapper.
 func strategyForCache(s desync.Strategy) desync.Strategy {
-	if !desync.IsPassThrough(s) {
-		return s
-	}
-	for i, arg := range s.Args {
-		if arg == "--auto" && i+1 < len(s.Args) && s.Args[i+1] == "torst,ssl_err" {
-			args := append(append([]string(nil), s.Args[:i]...), s.Args[i+2:]...)
-			return desync.Strategy{ID: desync.BaseID(s.ID), Args: args, Note: s.Note}
-		}
-	}
-	return s
+	return desync.StripPassThrough(s)
 }

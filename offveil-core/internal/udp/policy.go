@@ -6,8 +6,9 @@ import "strings"
 type QuicPolicy string
 
 const (
-	QuicDrop QuicPolicy = "drop"
-	QuicPass QuicPolicy = "pass"
+	QuicDrop                QuicPolicy = "drop"
+	QuicPass                QuicPolicy = "pass"
+	QuicDropForDesyncGroups QuicPolicy = "drop_for_desync_groups"
 )
 
 type UDPPath string
@@ -33,10 +34,15 @@ func ForOutbound(path string) Info {
 	case "direct":
 		return Info{Path: PathDirect, Quic: QuicPass, Note: "UDP and QUIC use the physical network."}
 	default:
-		// Turkish filtering inspects TCP SNI/Host, not QUIC; dropping QUIC
-		// would close a path that already works. Groups on the tunnel carry
-		// their own UDP.
-		return Info{Path: PathDirect, Quic: QuicPass, Note: "UDP and QUIC use the physical network; groups moved to the tunnel carry their UDP there."}
+		// Strict ISPs inspect QUIC Initial packets for filtered groups;
+		// dropping QUIC on desync-only canary groups forces clients onto
+		// TCP/443 desync, while general UDP/QUIC stays direct and tunneled
+		// groups carry their own UDP/QUIC through the tunnel.
+		return Info{
+			Path: PathDirect,
+			Quic: QuicDropForDesyncGroups,
+			Note: "UDP uses the physical network; QUIC is dropped for desync-only canary groups so clients use TCP, and tunneled groups carry their own UDP/QUIC.",
+		}
 	}
 }
 
