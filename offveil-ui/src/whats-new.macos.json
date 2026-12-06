@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0-beta.1",
+  "version": "1.1.0-beta.2",
   "notes": {
-    "tr": "Beta. Koruma artık önce ağınızı ölçüyor ve yalnızca gerekeni açıyor. Destek dosyası yönetici izni olmadan da eksiksiz oluşuyor.",
-    "en": "Beta. Protection now measures your network first and turns on only what is needed. Support files are complete without administrator access."
+    "tr": "Uygulama bazlı bölünmüş tünelleme eklendi. macOS'ta yüksek bağlantı limiti ve daha kararlı uyandırma/kurtarma ile güncellendi.",
+    "en": "Added per-app split tunneling. Updated macOS with higher connection limits and steadier wake recovery."
   }
 }

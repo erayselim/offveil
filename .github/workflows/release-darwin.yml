@@ -110,7 +110,7 @@ jobs:
         working-directory: offveil-ui
         run: |
           npm ci
-          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs
+          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs ../scripts/split-tunnel.test.cjs
 
       - name: Stage Darwin bundle binaries
         run: bash ./scripts/stage-bundle-darwin.sh

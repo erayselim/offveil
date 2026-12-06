@@ -29,7 +29,7 @@ jobs:
         run: go test ./...
       - name: Race check engine and network lifecycle
         working-directory: offveil-core
-        run: go test -race ./internal/engine ./internal/dns ./internal/capture ./internal/proc ./internal/power ./internal/ipc ./internal/desync ./internal/tunnel ./internal/support ./internal/appservice
+        run: go test -race ./internal/engine ./internal/dns ./internal/capture ./internal/proc ./internal/power ./internal/ipc ./internal/desync ./internal/tunnel ./internal/support ./internal/appservice ./internal/splittunnel
       - name: Packet-level UDP reassembly regression
         shell: pwsh
         run: ./scripts/test-tun-udp.ps1
@@ -70,4 +70,4 @@ jobs:
         run: |
           npm ci
           npm run typecheck
-          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs
+          node --test ../scripts/mac-release.test.cjs ../scripts/release.test.cjs ../scripts/status-polling.test.cjs ../scripts/connection-status.test.cjs ../scripts/split-tunnel.test.cjs

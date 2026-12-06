@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0-beta.1",
+  "version": "1.1.0-beta.2",
   "notes": {
-    "tr": "Beta. Koruma artık önce ağınızı ölçüyor ve yalnızca gerekeni açıyor. İndirmeler, oyunlar ve QUIC doğrudan gider; tünel sadece açılmayan hizmet için devreye girer.",
-    "en": "Beta. Protection now measures your network first and turns on only what is needed. Downloads, games and QUIC go direct; a tunnel is used only for a service that still fails."
+    "tr": "Uygulama bazlı bölünmüş tünelleme eklendi (Tümü, Yalnızca seçili, Hariç tut). Sıkı DPI hatları için geri dönüş ve tünel dayanıklılığı güçlendirildi.",
+    "en": "Added per-app split tunneling (All, Only selected, Exclude). Hardened DPI fallback and selective tunnel recovery on strict networks."
   }
 }
