@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0-beta.3",
+  "version": "1.1.0",
   "notes": {
-    "tr": "Daha hızlı açılış ve bağlanma, küçültülen uygulama boyutu ve daha düşük bellek kullanımı. DNS önbelleği ve arka plan süreç takibi optimize edildi.",
-    "en": "Faster startup and connection, smaller app binary, and lower memory usage. Optimized DNS caching and background process tracking."
+    "tr": "Katmanlı koruma, uygulama bazlı bölünmüş tünelleme (tümü, yalnızca seçili, hariç tut), daha hızlı açılış/bağlanma ve daha düşük bellek kullanımı. Sıkı ağlar için DPI ve tünel kararlılığı güçlendirildi.",
+    "en": "Layered protection, per-app split tunneling (all, only selected, or exclude), faster startup and connection times, and lower memory usage. Improved DPI and tunnel reliability on strict networks."
   }
 }
