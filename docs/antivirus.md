@@ -1,55 +1,42 @@
-# SmartScreen, Smart App Control, Defender
+# SmartScreen, Smart App Control, and Defender
 
-offveil Windows binaries are not Authenticode signed. There is no Microsoft
-publisher reputation to lean on.
+Windows binaries for offveil are not Authenticode-signed, so Windows has no Microsoft publisher reputation to trust automatically.
 
-Download only from this repo's GitHub Releases. Third-party mirrors are
-not trusted.
+Only download offveil from this repository's [GitHub Releases](https://github.com/erayselim/offveil/releases). Third-party mirrors are not trusted.
 
 ## SmartScreen
 
-Unsigned installers often show "Windows protected your PC".
+Unsigned installers usually trigger "Windows protected your PC":
 
-1. **More info**
-2. **Run anyway**
-3. On a new machine, check the hash first (below)
-
-Buying a certificate does not clear SmartScreen by itself. Reputation
-builds on a signed publisher identity over time.
+1. Click **More info**.
+2. Click **Run anyway**.
+3. If you want to verify the file first, check its SHA-256 hash below.
 
 ## Smart App Control (SAC)
 
-SAC is not SmartScreen. On some Windows 11 installs it blocks unsigned
-exe files with no "Run anyway".
+Smart App Control is separate from SmartScreen. On some Windows 11 installations, SAC blocks unsigned executables with no "Run anyway" option.
 
-This beta does not cover SAC-on machines. We do not tell you to turn SAC
-off: on systems upgraded from Windows 10 it may not be reversible.
+offveil currently cannot run on machines with SAC enabled. We do not recommend turning SAC off, because on some Windows 11 systems it cannot be turned back on without a clean install.
 
-If SAC is on, mark that separately on the beta form.
+## Windows Defender / antivirus false positives
 
-## Defender / AV false positives
+Unsigned TUN and DPI tools are frequently flagged by heuristic scanners. If `offveil.exe`, `offveil-core.exe`, `sing-box.exe`, `ciadpi.exe`, or `wintun.dll` gets quarantined:
 
-VPN/TUN plus desync heuristics often land unsigned tools in Defender
-quarantine.
-
-If `offveil.exe`, `offveil-core.exe`, `sing-box.exe`, `ciadpi.exe`, or
-`wintun.dll` is quarantined:
-
-1. Restore it from Protection history.
+1. Restore the file from **Windows Security → Protection history**.
 2. Add a folder exclusion for `C:\Program Files\offveil`.
-3. Put the ISP, Windows version, and threat name on the issue.
+3. If you open an issue, include your Windows version and the exact threat name Defender showed.
 
-Do not turn Defender off globally.
+Do not disable Defender globally.
 
-## Hash check
+## Verifying downloads
+
+Compare the installer hash against `SHA256SUMS.txt` on the same GitHub Release:
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\offveil_*_x64-setup.exe
 ```
 
-Compare with `SHA256SUMS.txt` on the same GitHub Release.
-
-Attestation (GitHub CLI):
+Optional build provenance check using GitHub CLI:
 
 ```powershell
 gh attestation verify .\offveil_*_x64-setup.exe --owner erayselim
@@ -57,23 +44,18 @@ gh attestation verify .\offveil_*_x64-setup.exe --owner erayselim
 
 ## What is signed
 
-The installer, `offveil-core.exe`, the UI, and the sidecars are not
-Authenticode signed. What you get instead:
+Even without an Authenticode certificate, every release asset is verified in other ways:
 
-| | |
-|--|--|
-| SHA-256 | `SHA256SUMS.txt` on the same release |
-| GitHub artifact attestation | `actions/attest-build-provenance` |
-| Tauri updater Ed25519 | `latest.json` + `.sig`; pubkey embedded in the UI |
-| Ruleset Ed25519 | `channel.json` + `active.json.sig`; pubkey embedded in core |
+| Layer | Mechanism |
+| --- | --- |
+| Release files | `SHA256SUMS.txt` on the release |
+| Build provenance | GitHub artifact attestation (`actions/attest-build-provenance`) |
+| App updates | Tauri Ed25519 signature (`latest.json` + `.sig`, public key embedded in the UI) |
+| Network ruleset | Ed25519 signature (`active.json.sig`, public key embedded in core) |
 
-Ruleset private key lives only in GitHub Actions secret
-`OFFVEIL_RULESET_PRIVATE_KEY`. Updater private key is
-`TAURI_SIGNING_PRIVATE_KEY`. Key handling:
-[docs/maintainer-secrets.md](maintainer-secrets.md).
+Signing keys live only in GitHub Actions secrets. See [docs/maintainer-secrets.md](maintainer-secrets.md).
 
-## Maintainer: each public asset
+## Maintainer checklist (per public release)
 
-1. VirusTotal URL of the installer (triage, not a proof).
-2. [Microsoft WDSI file submission](https://www.microsoft.com/en-us/wdsi/filesubmission)
-   on every release.
+1. Check the installer on VirusTotal (triage only).
+2. Submit the installer to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) to reduce Defender false positives.

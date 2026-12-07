@@ -1,12 +1,12 @@
 # Contributing
 
-Windows 10/11 amd64. Do not commit secrets, sidecar binaries, or runtime
-credentials (`offveil-core/data/*.json`, `.secrets/`).
+Supported targets: Windows 10/11 (x64) and macOS 12+ (Apple Silicon). Do not commit secrets, sidecar binaries, or runtime credentials (`offveil-core/data/*.json`, `.secrets/`).
 
 ## Setup
 
-Go 1.26.11, Node 22, and a stable Rust toolchain. Then follow the Build
-section in [README.md](README.md).
+Install Go 1.26.11, Node 22, and a stable Rust toolchain, then follow the build steps in [README.md](README.md) (or [offveil-core/README.md](offveil-core/README.md) and [offveil-ui/README.md](offveil-ui/README.md)).
+
+Run tests locally before opening a PR:
 
 ```powershell
 cd offveil-core
@@ -17,17 +17,16 @@ npm ci
 npm run typecheck
 ```
 
-IPC and ruleset shapes live in [docs/contracts.md](docs/contracts.md).
-Bump `contracts_version` on a breaking change.
+IPC and ruleset schemas live in [docs/contracts.md](docs/contracts.md). Bump `contracts_version` on any breaking change.
 
 ## Pull requests
 
-- Keep the UI as one switch. No ISP presets or desync knobs.
-- Match the existing tone: short, English in user-facing docs.
-- CI runs `go test` and `tsc` on every PR.
+- Keep the UI minimal. No ISP presets or raw DPI/desync knobs.
+- Keep user-facing docs short, direct, and in English (release notes include both English and Turkish).
+- CI runs `go test`, `tsc`, and Rust/release tests on every PR.
 
 ## Issues
 
-- Bug: [.github/ISSUE_TEMPLATE/bug.yml](.github/ISSUE_TEMPLATE/bug.yml)
-- Connection and beta feedback: [.github/ISSUE_TEMPLATE/beta.yml](.github/ISSUE_TEMPLATE/beta.yml)
-- Vulnerability: [SECURITY.md](SECURITY.md)
+- Bug report (English): [.github/ISSUE_TEMPLATE/bug.yml](.github/ISSUE_TEMPLATE/bug.yml)
+- Sorun bildir (Türkçe): [.github/ISSUE_TEMPLATE/beta.yml](.github/ISSUE_TEMPLATE/beta.yml)
+- Security vulnerability: [SECURITY.md](SECURITY.md)

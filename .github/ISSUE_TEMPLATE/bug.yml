@@ -21,14 +21,14 @@ body:
     id: version
     attributes:
       label: offveil version
-      placeholder: "1.0.0 (from Settings)"
+      placeholder: "1.1.0 (from Settings)"
     validations:
       required: true
   - type: input
     id: system
     attributes:
       label: Operating system and device
-      placeholder: "Windows 11 24H2 x64 / macOS 27.0.1, MacBook Pro M1"
+      placeholder: "Windows 11 24H2 x64 / macOS 15.3, MacBook Pro M1"
     validations:
       required: true
   - type: textarea
