@@ -1,10 +1,9 @@
 # offveil-ui
 
-Tauri 2 + React. No network work of its own. It talks to `offveil-core`
-over a local IPC transport. Contract: [docs/contracts.md](../docs/contracts.md).
+Tauri 2 + React desktop client. It does no networking of its own — all protection, probing, split-tunneling, and diagnostics run in `offveil-core` over local IPC ([docs/contracts.md](../docs/contracts.md)).
 
-- Windows: named pipe `\\.\pipe\offveil-core`
-- Darwin: unix socket `/var/run/offveil/core.sock` (`OFFVEIL_IPC_SOCK` override)
+- **Windows:** named pipe `\\.\pipe\offveil-core`
+- **macOS:** Unix socket `/var/run/offveil/core.sock` (`OFFVEIL_IPC_SOCK` overrides for dev)
 
 ## Dev (Windows)
 
@@ -23,7 +22,8 @@ npm run tauri dev
 ```bash
 cd ../offveil-core
 CGO_ENABLED=0 go build -o offveil-core ./cmd/offveil-core
-# optional: OFFVEIL_IPC_SOCK=$TMPDIR/offveil-$UID/core.sock ./offveil-core run
+# optional foreground daemon:
+# OFFVEIL_IPC_SOCK=$TMPDIR/offveil-$UID/core.sock ./offveil-core run
 
 cd ../offveil-ui
 export OFFVEIL_CORE_PATH="$(pwd)/../offveil-core/offveil-core"
@@ -31,14 +31,8 @@ npm install
 npm run tauri dev
 ```
 
-First protection start runs one-time admin (`osascript`) → `offveil-core setup`
-(LaunchDaemon + sudoers). After that the switch is passwordless.
+On macOS, the first protection start runs a one-time administrator prompt (`osascript`) → `offveil-core setup` (LaunchDaemon + sudoers). After that, toggling protection is passwordless.
 
-## Rust commands
+## Tauri bridge
 
-| Command | |
-|---------|--|
-| `probe_bootstrap` | Service / IPC state (`needs_install` only if the demand-start entry is missing) |
-| `ensure_service` | Windows `StartService` / Darwin `sudo -n … start` if registered; elevated `setup` only if missing/denied |
-| `get_status` | Core `status` |
-| `set_protection` | Core `start` / `stop` |
+The Rust layer (`src-tauri/src/`) bridges the React UI to `offveil-core` for service bootstrap (`probe_bootstrap`, `ensure_service`), protection state (`get_status`, `set_protection`), per-app split tunneling, support ZIP export, and signed in-app updates.

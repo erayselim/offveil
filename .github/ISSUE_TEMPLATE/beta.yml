@@ -21,14 +21,14 @@ body:
     id: app_version
     attributes:
       label: offveil sürümü
-      placeholder: "1.0.0 — Ayarlar'da görebilirsiniz"
+      placeholder: "1.1.0 — Ayarlar'da görebilirsiniz"
     validations:
       required: true
   - type: input
     id: system_version
     attributes:
       label: İşletim sistemi ve cihaz
-      placeholder: "Windows 11 24H2 x64 / macOS 27.0.1, MacBook Pro M1"
+      placeholder: "Windows 11 24H2 x64 / macOS 15.3, MacBook Pro M1"
     validations:
       required: true
   - type: textarea

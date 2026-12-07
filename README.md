@@ -1,13 +1,10 @@
 <img src="https://cdn.gtaup.com/_-GYV5he.svg" alt="offveil" width="360" />
 
-<b>Windows and macOS client for open network access.</b><br>
-One switch. Local DoH always; local DPI bypass when your network filters; a tunnel only for what still fails.
+**Windows and macOS client for open network access.**
 
-Downloads, games and QUIC stay on your normal connection. See
-[the network architecture](docs/network-architecture.md) for the layers and how
-they are measured.
+One switch. offveil checks what your network actually blocks and turns on only what's needed: local DoH first, local DPI bypass when connections are filtered, and a tunnel only for what still fails. Games, downloads, and unfiltered traffic stay on your normal connection. You can also include or exclude specific apps.
 
-<a href="https://github.com/erayselim/offveil/releases"><img src="https://img.shields.io/github/v/release/erayselim/offveil?include_prereleases&style=flat-square&color=2CC295" alt="Release" /></a>
+<a href="https://github.com/erayselim/offveil/releases/latest"><img src="https://img.shields.io/github/v/release/erayselim/offveil?style=flat-square&color=2CC295" alt="Release" /></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/erayselim/offveil?style=flat-square&color=2CC295" alt="License" /></a>
 <a href="https://github.com/erayselim/offveil/releases"><img src="https://img.shields.io/github/downloads/erayselim/offveil/total?style=flat-square&color=2CC295" alt="Downloads" /></a>
 
@@ -19,48 +16,91 @@ they are measured.
 
 ## Download
 
-**[Windows 64-bit](https://github.com/erayselim/offveil/releases/download/v1.0.3/offveil_1.0.3_x64-setup.exe)** · **[Mac — Apple Silicon](https://github.com/erayselim/offveil/releases/download/v1.0.3/offveil_1.0.3_aarch64.dmg)**
+**[Windows 64-bit](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_x64-setup.exe)** · **[macOS — Apple Silicon](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_aarch64.dmg)**
 
-Stable: **1.0.3**. Intel Macs are not supported. [Latest stable release](https://github.com/erayselim/offveil/releases/latest).
+Current stable release: **v1.1.0** ([all releases](https://github.com/erayselim/offveil/releases)). Intel Macs are not supported.
 
-Beta builds are published as GitHub pre-releases for testers and are never offered to stable installs by the updater. Install a beta by hand from [Releases](https://github.com/erayselim/offveil/releases); after that, the beta app updates within the beta channel.
+Already installed? Update inside the app via **Settings → Check for Updates**. Beta builds are published as GitHub pre-releases for testers and never auto-push to stable users.
 
-Existing users can use **Check for Updates**. Verify downloads against `SHA256SUMS.txt` on the same release:
+### First launch notes
+
+- **Windows:** Installs per-machine to `C:\Program Files\offveil` and registers `offveil-core` as a manual-start service. Because the installer is not Authenticode-signed, SmartScreen will warn you — click **More info → Run anyway**. Windows 11 Smart App Control blocks unsigned apps with no override; we don't ask you to turn it off. Details in [docs/antivirus.md](docs/antivirus.md).
+- **macOS:** Drag `offveil.app` to Applications, try opening it, then allow it under **System Settings → Privacy & Security → Open Anyway** (the app is ad-hoc signed, not notarized). Details in [docs/beta-mac.md](docs/beta-mac.md).
+
+### Verify downloads
+
+Compare the file hash against `SHA256SUMS.txt` on the release page:
 
 ```powershell
+# Windows
 Get-FileHash -Algorithm SHA256 .\offveil_*_x64-setup.exe
 ```
 
-Attestation, if you want it:
+```bash
+# macOS
+shasum -a 256 ~/Downloads/offveil_*_aarch64.dmg
+```
+
+Optional GitHub build provenance check:
 
 ```powershell
 gh attestation verify .\offveil_*_x64-setup.exe --owner erayselim
 ```
 
-SmartScreen will show "Windows protected your PC". Use **More info**, then **Run anyway**. Smart App Control blocks unsigned binaries with no bypass. We do not tell you to turn SAC off. See [docs/antivirus.md](docs/antivirus.md).
+If something breaks, save a support file from **Settings → Save a support file** (app names, paths, and public IPs are stripped) and open an issue using the [bug form](.github/ISSUE_TEMPLATE/bug.yml) or [Turkish form](.github/ISSUE_TEMPLATE/beta.yml).
 
-On Mac, drag the app into Applications, try opening it, then use System Settings → Privacy & Security → Open Anyway. This free build is ad-hoc signed, without Apple notarization. See [Mac installation and troubleshooting](docs/beta-mac.md).
+## Why offveil?
 
-The NSIS installer is per-machine (`C:\Program Files\offveil`, one UAC). It registers `offveil-core` as a manual-start service. The switch in the UI starts and stops protection.
+Most bypass tools make you choose between two annoying extremes: either you hand-tune `.bat` files and raw CLI flags every time your ISP tweaks its filter, or you push your entire connection through a VPN and live with higher game ping, slower downloads, and broken banking sites.
 
-If something breaks, export a support file from Settings and use the [issue form](.github/ISSUE_TEMPLATE/beta.yml).
+offveil is built to stay out of your way:
 
-## Layout
+- **Measures first, touches only what's blocked.** It checks your network before starting extra layers. If DNS is enough, it never even creates a TUN adapter. Unfiltered sites, games, OS updates, banks, and downloads stay on your normal connection.
+- **No `.bat` files or flag hunting.** When an ISP changes how it filters, offveil scans for a working desync strategy automatically and caches it per network — and if local desync can't open a destination, only that group falls back to a tunnel.
+- **Per-app split tunneling that actually works.** Choose **All**, **Only selected**, or **Exclude** from the UI. Child processes (like game launchers or Electron apps) are handled automatically, and list edits apply live without dropping your connection.
+- **Built for daily use, not tinkering.** Native Windows Service and macOS LaunchDaemon, automatic recovery after sleep/wake or Wi-Fi switches, clean teardown on stop, and zero telemetry.
+
+### How it compares
+
+| | **offveil** | **GoodbyeDPI / Zapret** | **ByeDPI / SpoofDPI (standalone)** | **Cloudflare WARP / VPNs** |
+| --- | --- | --- | --- | --- |
+| **Setup** | One switch, desktop UI | CLI flags / `.bat` scripts | CLI + manual proxy config | One switch, desktop UI |
+| **Auto strategy & fallback** | Automatic scan + selective tunnel fallback | Manual preset hunting | Manual flags, no tunnel fallback | Full tunnel always |
+| **Impact on games & downloads** | Direct by default (no ping/speed hit) | Direct, but global WinDivert/packet hooks | Proxy-only (no UDP/non-proxy apps) | Adds latency & routes all traffic |
+| **Per-app split tunneling** | Built-in (live updates + child processes) | No | Manual per-app proxy | Limited or paid |
+| **Platforms** | Windows & macOS (Apple Silicon) | Windows (GoodbyeDPI) / Linux-first (Zapret) | Cross-platform CLI | Cross-platform |
+| **Privacy & updates** | Open source, zero telemetry, signed rulesets | Open source, manual updates | Open source, manual updates | Closed source / account or remote exit |
+
+*(offveil builds on top of great open-source tools like ByeDPI and sing-box — the difference is the engine around them that probes, adapts, and recovers automatically.)*
+
+## Under the hood
+
+Every piece of the stack was picked for low resource usage, clean OS integration, and verifiability:
+
+- **Core engine in Go (`offveil-core`):** Runs as a native Windows Service or macOS LaunchDaemon with a tight IPC boundary (named pipe with locked DACL on Windows, root Unix socket on macOS). Handles local DoH (Google with ECS first, raced with Quad9/Cloudflare), active network probing, strategy scanning, and recovery.
+- **Desktop UI in Tauri 2 + React (`offveil-ui`):** Uses the OS WebView instead of bundling Chromium/Electron, keeping the installer small, startup fast, and idle memory low. The UI does no networking of its own.
+- **Selective gateway via `sing-box`:** Built from pinned upstream source with a vulnerability-checked Go toolchain. Owns a single TUN interface so switching routes or updating split-tunnel lists happens live without tearing down the adapter.
+- **Local TCP desync via `ByeDPI` (`ciadpi`):** Runs in pass-through mode first so unfiltered connections pay zero split/disorder overhead, with a built-in `tls_record_fragment` fallback and a WireGuard handshake fallback when ISPs throttle UDP.
+- **Ed25519-signed rulesets & verifiable builds:** Network policy updates are cryptographically signed and can adapt to new ISP blocks without waiting for a full app release. Every release ships with `SHA256SUMS.txt` and GitHub build provenance attestations.
+
+For the full technical breakdown, see [docs/network-architecture.md](docs/network-architecture.md).
+
+## Repo layout
 
 ```text
-offveil-core/   Windows Service, policy, probe, sidecars
-offveil-ui/     Tauri 2 + React client
-ruleset/        Signed network controls and optional DIRECT exceptions
-docs/           IPC contract, threat model, AV notes
+offveil-core/   Background service (Windows Service & macOS LaunchDaemon), probing, sidecars
+offveil-ui/     Tauri 2 + React desktop app
+ruleset/        Signed network policy and direct exclusions
+docs/           Architecture, IPC contract, threat model, troubleshooting
 ```
 
-IPC: [docs/contracts.md](docs/contracts.md).
-Engine lifecycle and recovery: [docs/engine-reliability.md](docs/engine-reliability.md).
-Network routing: [docs/network-architecture.md](docs/network-architecture.md).
+- How protection layers work: [docs/network-architecture.md](docs/network-architecture.md)
+- IPC contract: [docs/contracts.md](docs/contracts.md)
+- Engine recovery: [docs/engine-reliability.md](docs/engine-reliability.md)
 
-## Build
+## Build from source
 
-Core needs an admin / service account at runtime:
+`offveil-core` needs admin/root privileges at runtime. Quick Windows build:
 
 ```powershell
 cd offveil-core
@@ -70,8 +110,6 @@ cd offveil-core
 go build -o offveil-core.exe ./cmd/offveil-core
 ```
 
-UI:
-
 ```powershell
 cd offveil-ui
 $env:OFFVEIL_CORE_PATH = (Resolve-Path ..\offveil-core\offveil-core.exe).Path
@@ -79,12 +117,12 @@ npm install
 npm run tauri dev
 ```
 
-More in [offveil-core/README.md](offveil-core/README.md) and [offveil-ui/README.md](offveil-ui/README.md).
+For macOS and full dev instructions, see [offveil-core/README.md](offveil-core/README.md) and [offveil-ui/README.md](offveil-ui/README.md).
 
-## Contributing
+## Contributing & security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go through [SECURITY.md](SECURITY.md), not public issues.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues privately through [SECURITY.md](SECURITY.md) rather than opening a public issue.
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). Sidecars: [THIRD_PARTY.md](THIRD_PARTY.md).
+Apache-2.0 ([LICENSE](LICENSE)). Third-party sidecars and licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
