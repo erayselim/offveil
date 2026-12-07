@@ -15,7 +15,7 @@ they are measured.
 
 | Protected | Not protected |
 | --- | --- |
-| <img src="https://cdn.gtaup.com/8em0Untu.webp" width="260" alt="Protected" /> | <img src="https://cdn.gtaup.com/ejxN-hWI.webp" width="260" alt="Not protected" /> |
+| <img src="https://cdn.gtaup.com/h-L5p8w_.webp" width="260" alt="Protected" /> | <img src="https://cdn.gtaup.com/hB4d5scI.webp" width="260" alt="Not protected" /> |
 
 ## Download
 
