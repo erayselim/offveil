@@ -39,6 +39,7 @@ func Start(ctx context.Context, interval time.Duration, fp FingerprintFunc, onCh
 
 func run(ctx context.Context, interval time.Duration, fp FingerprintFunc, onChange func(prev, next string)) {
 	prev := fp()
+	wasOffline := prev == "" || prev == "offline"
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -47,13 +48,16 @@ func run(ctx context.Context, interval time.Duration, fp FingerprintFunc, onChan
 			return
 		case <-ticker.C:
 			next := fp()
-			if next == prev || next == "" || next == "offline" {
-				if next != "" && next != "offline" {
-					prev = next
+			if next == "" || next == "offline" {
+				if prev != "" && prev != "offline" {
+					wasOffline = true
 				}
 				continue
 			}
-			// Candidate change - debounce then re-sample.
+			if next == prev && !wasOffline {
+				continue
+			}
+			// Candidate change (including return from offline to the same network) - debounce then re-sample.
 			candidate := next
 			timer := time.NewTimer(Debounce)
 			select {
@@ -63,17 +67,31 @@ func run(ctx context.Context, interval time.Duration, fp FingerprintFunc, onChan
 			case <-timer.C:
 			}
 			stable := fp()
-			if stable == "" || stable == "offline" || stable == prev || stable != candidate {
+			if stable == "" || stable == "offline" {
+				if prev != "" && prev != "offline" {
+					wasOffline = true
+				}
+				continue
+			}
+			if stable != candidate {
 				// Only advance the baseline after reporting a stable change.
 				// A -> B -> C during debounce must retry C, not silently adopt it
 				// while the engine is still bound to A.
 				continue
 			}
-			slog.Info("netwatch: egress fingerprint changed", "from", prev, "to", stable)
-			if onChange != nil {
-				onChange(prev, stable)
+			if stable == prev && !wasOffline {
+				continue
 			}
+			from := prev
+			if wasOffline {
+				from = "offline"
+			}
+			slog.Info("netwatch: egress fingerprint changed", "from", from, "to", stable)
 			prev = stable
+			wasOffline = false
+			if onChange != nil {
+				onChange(from, stable)
+			}
 		}
 	}
 }

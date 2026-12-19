@@ -51,7 +51,6 @@ func main() {
 	case "install":
 		mustServiceControl("install")
 	case "uninstall":
-		leftoverNetworkCleanup()
 		mustServiceControl("uninstall")
 	case "repair":
 		printRepair(repair.Run())
@@ -255,10 +254,16 @@ func mustServiceControl(action string) {
 			afterInstall()
 		}
 	case "uninstall":
+		// Stop the running service before deleting it or cleaning up network
+		// state so open TUN/Wintun handles and sidecars are released first.
+		if err := stopService(svc); err != nil {
+			slog.Info("uninstall: stop before delete returned", "err", err)
+		}
 		opErr = svc.Uninstall()
 		if opErr == nil {
 			afterUninstall()
 		}
+		leftoverNetworkCleanup()
 	case "start":
 		opErr = startService(svc)
 	case "stop":

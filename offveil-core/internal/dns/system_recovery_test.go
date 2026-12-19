@@ -88,3 +88,26 @@ func TestApplyDoesNotGuessDNSAfterSnapshotReadFailure(t *testing.T) {
 		t.Fatal("DNS changed before original configuration was known")
 	}
 }
+
+func TestStubShutdownBeforeServeReleasesSockets(t *testing.T) {
+	stub := NewStub(nil, nil)
+	udp, tcp, err := stub.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := tcp.Addr().String()
+	if err := stub.Shutdown(); err != nil {
+		t.Fatalf("shutdown before serve: %v", err)
+	}
+	if err := stub.Serve(addr, udp, tcp); err != nil {
+		t.Fatalf("serve after shutdown: %v", err)
+	}
+	// Verify the TCP port is no longer leaked/bound.
+	stub2 := NewStub(nil, nil)
+	u2, t2, err := stub2.Listen(addr)
+	if err != nil {
+		t.Fatalf("port remained leaked after early shutdown: %v", err)
+	}
+	_ = u2.Close()
+	_ = t2.Close()
+}

@@ -11,7 +11,8 @@
 | Surface | Risk | Mitigation |
 |---------|------|------------|
 | Named pipe IPC `\\.\pipe\offveil-core` | Local privilege abuse | SDDL `SY` (full) + `AU` (RW); `FILE_PIPE_REJECT_REMOTE_CLIENTS`; method allowlist; 64 KiB request cap |
-| LOCAL SYSTEM service `offveil-core` | Broad OS rights | Minimal RPC; Job Object kill-on-close; crash cleanup; writes under `%ProgramData%\offveil` |
+| LOCAL SYSTEM service `offveil-core` | Broad OS rights | Minimal RPC; Job Object kill-on-close; crash and boot-time cleanup; protected `%ProgramData%\offveil` DACL (`SY` + `BA`), reparse-point rejection, atomic writes, and cached strategy arg allowlist |
+| Elevated setup (`offveil-core setup`) | Binary planting before elevation | Release builds resolve `offveil-core` strictly from the app's own install/bundle directory (no `OFFVEIL_CORE_PATH` or CWD lookup; symlinks rejected) |
 | App auto-update | Supply chain | HTTPS GitHub Releases + Tauri Ed25519 pubkey; unsigned NSIS still hits SmartScreen/SAC |
 | Ruleset update | Supply chain | Ed25519; unsigned/invalid remote discarded; prod private key only in CI |
 | Diagnostics | PII leak | Local zip, PII scrub; no telemetry; user attaches it to an issue |

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 )
 
 func sha256Hex(b []byte) string {
@@ -155,27 +157,15 @@ func tryRemoteUpdate(ctx context.Context, client *http.Client, ch Channel, pubHe
 		return nil, fmt.Errorf("remote ruleset version %d < min %d", doc.Version, ch.MinRulesetVersion)
 	}
 
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		return nil, err
-	}
 	jp := filepath.Join(cacheDir, ch.RulesetFile)
 	sp := filepath.Join(cacheDir, ch.SignatureFile)
-	tmpJ := jp + ".tmp"
-	tmpS := sp + ".tmp"
-	if err := os.WriteFile(tmpJ, raw, 0644); err != nil {
+	if err := appdir.WriteFileAtomic(jp, raw, 0o644); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(tmpS, []byte(strings.TrimSpace(string(sigB64))+"\n"), 0644); err != nil {
-		_ = os.Remove(tmpJ)
+	if err := appdir.WriteFileAtomic(sp, []byte(strings.TrimSpace(string(sigB64))+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmpJ, jp); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmpS, sp); err != nil {
-		return nil, err
-	}
-	_ = os.WriteFile(metaPath, []byte(now().UTC().Format(time.RFC3339)+"\n"), 0644)
+	_ = appdir.WriteFileAtomic(metaPath, []byte(now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 
 	snap := Snapshot{
 		Doc:       doc,

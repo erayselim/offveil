@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -72,6 +73,9 @@ func OpenStrategyStore(path string) (*StrategyStore, error) {
 			Entries: make(map[string]PersistedStrategy),
 		},
 	}
+	if err := appdir.RejectReparsePoint(path); err != nil {
+		return nil, fmt.Errorf("desync strategy store: %w", err)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -128,6 +132,11 @@ func (s *StrategyStore) Lookup(asn string) (Strategy, bool) {
 	if e.StrategyID == "" || len(e.Args) == 0 {
 		return Strategy{}, false
 	}
+	if err := ValidateStrategyArgs(e.Args, runtime.GOOS); err != nil {
+		delete(s.data.Entries, asn)
+		_ = s.saveLocked()
+		return Strategy{}, false
+	}
 	return Strategy{ID: e.StrategyID, Args: append([]string(nil), e.Args...), Note: "asn-cache"}, true
 }
 
@@ -138,6 +147,9 @@ func (s *StrategyStore) Put(asn string, strat Strategy, host string) error {
 	}
 	if strat.ID == "" || len(strat.Args) == 0 {
 		return fmt.Errorf("desync strategy store: empty strategy")
+	}
+	if err := ValidateStrategyArgs(strat.Args, runtime.GOOS); err != nil {
+		return fmt.Errorf("desync strategy store: invalid args: %w", err)
 	}
 	asn = normalizeASN(asn)
 	s.mu.Lock()
@@ -175,19 +187,12 @@ func (s *StrategyStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0755); err != nil {
-		return err
-	}
 	s.data.Version = strategyStoreVer
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return appdir.WriteFileAtomic(s.path, b, 0o644)
 }
 
 func normalizeASN(asn string) string {

@@ -94,6 +94,12 @@ fn is_cargo_debug_exe(path: &Path) -> bool {
     false
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_transient_macos_bundle(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("/AppTranslocation/")
+}
+
 #[cfg(windows)]
 fn run_command() -> Result<String, String> {
     let exe = exe_path()?;
@@ -108,25 +114,36 @@ pub fn sync_on_launch(app: &AppHandle) {
         if is_cargo_debug_exe(&exe) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if want && is_transient_macos_bundle(&exe) {
+            return;
+        }
     }
-    if let Err(e) = apply_registry(want) {
+    if let Err(e) = apply_registry(want, false) {
         eprintln!("offveil autostart sync: {e}");
     }
 }
 
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
-    apply_registry(enabled)?;
+    // Persist the marker before touching the OS login registration so a failure
+    // or signal cannot leave the preference out of sync.
     write_pref(app, enabled)?;
+    if let Err(e) = apply_registry(enabled, true) {
+        let _ = write_pref(app, !enabled);
+        return Err(e);
+    }
     Ok(enabled)
 }
 
-fn apply_registry(enabled: bool) -> Result<(), String> {
+fn apply_registry(enabled: bool, force_approve: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         if enabled {
             let cmd = run_command()?;
             win::set_sz(RUN_SUBKEY, VALUE_NAME, &cmd)?;
-            win::set_bin(APPROVED_SUBKEY, VALUE_NAME, &STARTUP_APPROVED_ENABLED)?;
+            if force_approve || !win::value_exists(APPROVED_SUBKEY, VALUE_NAME) {
+                win::set_bin(APPROVED_SUBKEY, VALUE_NAME, &STARTUP_APPROVED_ENABLED)?;
+            }
         } else {
             win::delete_value(RUN_SUBKEY, VALUE_NAME);
             win::delete_value(APPROVED_SUBKEY, VALUE_NAME);
@@ -139,11 +156,12 @@ fn apply_registry(enabled: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = force_approve;
         apply_launch_agent(enabled)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = enabled;
+        let _ = (enabled, force_approve);
         Ok(())
     }
 }
@@ -198,24 +216,33 @@ fn apply_launch_agent(enabled: bool) -> Result<(), String> {
     let plist_path = agent_plist_path();
     if enabled {
         let exe = exe_path()?;
+        if is_transient_macos_bundle(&exe) {
+            return Err("Uygulama geçici disk kalıbından çalışıyor; önce Applications klasörüne taşıyın".into());
+        }
         let body = launch_agent_plist(&exe);
         if let Some(parent) = plist_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("LaunchAgents: {e}"))?;
         }
         std::fs::write(&plist_path, body).map_err(|e| format!("LaunchAgent write: {e}"))?;
+        // Re-enable in case a prior disable wrote a launchd override.
         // Do not bootstrap: RunAtLoad would spawn a second UI. Next login loads the file.
+        set_launchd_enabled(true);
         Ok(())
     } else {
-        bootout_agent();
         if plist_path.is_file() {
             std::fs::remove_file(&plist_path).map_err(|e| format!("LaunchAgent remove: {e}"))?;
         }
+        // Do NOT call `launchctl bootout` on our own active LaunchAgent job:
+        // that sends SIGTERM to the running UI process immediately. Because
+        // KeepAlive is false, removing the plist + `launchctl disable` stops
+        // future logins without killing the active session.
+        set_launchd_enabled(false);
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
-fn bootout_agent() {
+fn set_launchd_enabled(enabled: bool) {
     let uid = unsafe {
         #[link(name = "c")]
         extern "C" {
@@ -224,8 +251,9 @@ fn bootout_agent() {
         getuid()
     };
     let target = format!("gui/{uid}/{AGENT_LABEL}");
+    let verb = if enabled { "enable" } else { "disable" };
     let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &target])
+        .args([verb, &target])
         .status();
 }
 
@@ -233,9 +261,36 @@ fn bootout_agent() {
 mod win {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+
+    pub fn value_exists(subkey: &str, name: &str) -> bool {
+        let sub = wide(subkey);
+        let mut hkey = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+        };
+        if status != ERROR_SUCCESS {
+            return false;
+        }
+        let wname = wide(name);
+        let q = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        q == ERROR_SUCCESS
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -349,5 +404,18 @@ mod tests {
         assert!(xml.contains("&amp;"));
         assert!(xml.contains("&lt;"));
         assert!(!xml.contains("/tmp/offveil&ui<x>"));
+    }
+
+    #[test]
+    fn transient_macos_bundles_detected() {
+        assert!(is_transient_macos_bundle(Path::new(
+            "/Volumes/offveil/offveil.app/Contents/MacOS/offveil"
+        )));
+        assert!(is_transient_macos_bundle(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/offveil.app/Contents/MacOS/offveil"
+        )));
+        assert!(!is_transient_macos_bundle(Path::new(
+            "/Applications/offveil.app/Contents/MacOS/offveil"
+        )));
     }
 }

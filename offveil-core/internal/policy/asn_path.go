@@ -119,18 +119,11 @@ func (s *ASNPathStore) Put(asn, path string) error {
 }
 
 func (s *ASNPathStore) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return appdir.WriteFileAtomic(s.path, raw, 0o644)
 }
 
 func normalizeASNKey(asn string) string {

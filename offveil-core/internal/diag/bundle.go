@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -103,11 +104,13 @@ const maxInlineReport = 1 << 20
 // ensureReadableDir creates dir and, because a root umask can produce 0700,
 // sets 0755 explicitly so the desktop user can open sanitized files.
 func ensureReadableDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := appdir.EnsureDir(dir); err != nil {
 		return err
 	}
-	if st, err := os.Stat(dir); err == nil && st.Mode().Perm()&0o055 != 0o055 {
-		return os.Chmod(dir, 0o755)
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(dir); err == nil && st.Mode().Perm()&0o055 != 0o055 {
+			return os.Chmod(dir, 0o755)
+		}
 	}
 	return nil
 }

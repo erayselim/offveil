@@ -5,10 +5,25 @@ import (
 	"time"
 )
 
-// All helpers in this file require e.mu.
+// All helpers in this file require e.mu (except cancelActiveSession).
 func (e *Engine) beginSessionLocked() {
 	e.cancelSessionLocked()
-	e.sessionCtx, e.sessionCancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	e.sessionCtx, e.sessionCancel = ctx, cancel
+	e.cancelMu.Lock()
+	e.activeCancel = cancel
+	e.cancelMu.Unlock()
+}
+
+// cancelActiveSession cancels any in-flight Start or gateway rebuild without
+// waiting for e.mu so Stop/CrashCleanup stay within OS service stop budgets.
+func (e *Engine) cancelActiveSession() {
+	e.cancelMu.Lock()
+	cancel := e.activeCancel
+	e.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (e *Engine) cancelSessionLocked() {
@@ -19,6 +34,9 @@ func (e *Engine) cancelSessionLocked() {
 	e.networkCheck = nil
 	e.networkFailures = 0
 	e.lastPathCheck = time.Time{}
+	e.cancelMu.Lock()
+	e.activeCancel = nil
+	e.cancelMu.Unlock()
 	if e.sessionCancel != nil {
 		e.sessionCancel()
 		e.sessionCancel = nil

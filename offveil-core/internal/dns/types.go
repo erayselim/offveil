@@ -26,6 +26,8 @@ type QueryObserver func(host string)
 
 // Config controls the DNS protection stack.
 type Config struct {
+	// Context cancels DNS startup before system DNS/NRPT changes are applied (optional).
+	Context context.Context
 	// Client shares bootstrap DNS answers/connections with the live stub.
 	// The session owns it and closes it during shutdown. Nil creates a client.
 	Client *DoHClient

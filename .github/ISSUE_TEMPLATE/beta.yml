@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Ne yaşadığınızı ve hangi adımda olduğunu kısaca anlatın.
-        Varsa Ayarlar → Destek dosyası kaydet üzerinden aldığınız ZIP'i ekleyin.
+        Varsa Ayarlar → Destek dosyası al üzerinden aldığınız ZIP'i ekleyin.
   - type: dropdown
     id: platform
     attributes:

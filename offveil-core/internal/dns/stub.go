@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,8 +19,12 @@ type Stub struct {
 	poison  *PoisonSet
 	onQuery QueryObserver
 
-	udpServer *mdns.Server
-	tcpServer *mdns.Server
+	mu          sync.Mutex
+	closed      bool
+	udpConn     net.PacketConn
+	tcpListener net.Listener
+	udpServer   *mdns.Server
+	tcpServer   *mdns.Server
 
 	queries          atomic.Uint64
 	fallbacks        atomic.Uint64
@@ -56,6 +61,16 @@ func (s *Stub) Listen(addr string) (udp net.PacketConn, tcp net.Listener, err er
 		_ = udp.Close()
 		return nil, nil, fmt.Errorf("dns stub tcp listen %s: %w", addr, err)
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = udp.Close()
+		_ = tcp.Close()
+		return nil, nil, fmt.Errorf("dns stub already closed")
+	}
+	s.udpConn = udp
+	s.tcpListener = tcp
+	s.mu.Unlock()
 	return udp, tcp, nil
 }
 
@@ -64,7 +79,7 @@ func (s *Stub) Serve(addr string, udp net.PacketConn, tcp net.Listener) error {
 	mux := mdns.NewServeMux()
 	mux.HandleFunc(".", s.handle)
 
-	s.udpServer = &mdns.Server{
+	udpSrv := &mdns.Server{
 		Addr:         addr,
 		Net:          "udp",
 		PacketConn:   udp,
@@ -73,7 +88,7 @@ func (s *Stub) Serve(addr string, udp net.PacketConn, tcp net.Listener) error {
 		ReadTimeout:  3 * time.Second,
 		WriteTimeout: 3 * time.Second,
 	}
-	s.tcpServer = &mdns.Server{
+	tcpSrv := &mdns.Server{
 		Addr:         addr,
 		Net:          "tcp",
 		Listener:     tcp,
@@ -82,22 +97,55 @@ func (s *Stub) Serve(addr string, udp net.PacketConn, tcp net.Listener) error {
 		WriteTimeout: 3 * time.Second,
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = udp.Close()
+		_ = tcp.Close()
+		return nil
+	}
+	s.udpServer = udpSrv
+	s.tcpServer = tcpSrv
+	s.udpConn = nil
+	s.tcpListener = nil
+	s.mu.Unlock()
+
 	errCh := make(chan error, 2)
-	go func() { errCh <- s.udpServer.ActivateAndServe() }()
-	go func() { errCh <- s.tcpServer.ActivateAndServe() }()
+	go func() { errCh <- udpSrv.ActivateAndServe() }()
+	go func() { errCh <- tcpSrv.ActivateAndServe() }()
 	return <-errCh
 }
 
-// Shutdown stops the stub.
+// Shutdown stops the stub, closing bound sockets even if Serve has not started yet.
 func (s *Stub) Shutdown() error {
+	s.mu.Lock()
+	s.closed = true
+	udpSrv := s.udpServer
+	tcpSrv := s.tcpServer
+	udpConn := s.udpConn
+	tcpListener := s.tcpListener
+	s.udpServer = nil
+	s.tcpServer = nil
+	s.udpConn = nil
+	s.tcpListener = nil
+	s.mu.Unlock()
+
 	var first error
-	if s.udpServer != nil {
-		if err := s.udpServer.Shutdown(); err != nil {
+	if udpSrv != nil {
+		if err := udpSrv.Shutdown(); err != nil {
+			first = err
+		}
+	} else if udpConn != nil {
+		if err := udpConn.Close(); err != nil {
 			first = err
 		}
 	}
-	if s.tcpServer != nil {
-		if err := s.tcpServer.Shutdown(); err != nil && first == nil {
+	if tcpSrv != nil {
+		if err := tcpSrv.Shutdown(); err != nil && first == nil {
+			first = err
+		}
+	} else if tcpListener != nil {
+		if err := tcpListener.Close(); err != nil && first == nil {
 			first = err
 		}
 	}
