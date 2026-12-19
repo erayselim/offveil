@@ -81,6 +81,7 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 	}
 	if e.dnsConfig != nil {
 		dnsCfg = *e.dnsConfig
+		dnsCfg.Context = sessionCtx
 	}
 	e.publishOperationLocked("recovery_" + component)
 	e.mu.Unlock()
@@ -137,6 +138,7 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 	}
 	e.mu.Lock()
 	if !e.currentSessionLocked(generation) {
+		keepSystemDNS := e.dns != nil
 		e.mu.Unlock()
 		if nextDes != nil {
 			_ = nextDes.Close()
@@ -145,7 +147,13 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 			_ = nextTun.Close()
 		}
 		if nextDNS != nil {
-			_ = nextDNS.Close()
+			if keepSystemDNS {
+				if stubCloser, ok := nextDNS.(interface{ CloseWithoutSystemRestore() error }); ok {
+					_ = stubCloser.CloseWithoutSystemRestore()
+				}
+			} else {
+				_ = nextDNS.Close()
+			}
 		}
 		return
 	}

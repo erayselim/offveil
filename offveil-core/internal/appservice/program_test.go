@@ -79,3 +79,39 @@ func TestListenerLossRestoresOwnedStateBeforeFailureExit(t *testing.T) {
 		t.Fatal("listener loss left a running phantom service")
 	}
 }
+
+func TestBootCleanupRunsBeforeIPCAndShutdownFallbackExits(t *testing.T) {
+	p := NewProgram()
+	var order []string
+	ready := make(chan struct{})
+	p.ipcReady = ready
+	p.bootCleanup = func() {
+		order = append(order, "cleanup")
+	}
+	p.serveIPC = func(ctx context.Context) error {
+		order = append(order, "ipc")
+		close(ready)
+		<-ctx.Done()
+		return nil
+	}
+	exit := make(chan int, 1)
+	p.exitProcess = func(code int) { exit <- code }
+
+	if err := p.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) < 2 || order[0] != "cleanup" || order[1] != "ipc" {
+		t.Fatalf("unexpected startup order: %v", order)
+	}
+
+	// With nil service handle, stopServiceManager fails and fallback must exit 0.
+	p.requestShutdown()
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatalf("expected clean exit 0, got %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown fallback left zombie process running")
+	}
+}

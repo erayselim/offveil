@@ -350,8 +350,13 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	}
 	if offline {
 		e.classification = &Classification{DPI: DPIOffline, CheckedAt: now.UTC().Format(time.RFC3339)}
-	} else if e.classification != nil && e.classification.DPI == DPIOffline {
-		e.classification.DPI, e.reclassify = DPIPresent, true
+	} else {
+		if e.classification != nil && e.classification.DPI == DPIOffline {
+			e.classification.DPI, e.reclassify = DPIPresent, true
+		}
+		if e.healDeferredOffline {
+			e.requestHealLocked("network_change")
+		}
 	}
 	// Controls failing only through the gateway point at our own path, not
 	// at the line. Journal it once per episode for support exports.

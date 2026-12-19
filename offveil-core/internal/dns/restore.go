@@ -49,23 +49,19 @@ func DefaultRestorePath() string {
 func SaveRestoreSnapshot(snap RestoreSnapshot) error {
 	snap.Version = restoreSnapshotVer
 	path := DefaultRestorePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return appdir.WriteFileAtomic(path, raw, 0o644)
 }
 
 // LoadRestoreSnapshot reads the undo file. nil, nil when absent.
 func LoadRestoreSnapshot() (*RestoreSnapshot, error) {
 	path := DefaultRestorePath()
+	if err := appdir.RejectReparsePoint(path); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {

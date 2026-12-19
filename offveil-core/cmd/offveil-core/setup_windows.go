@@ -8,6 +8,7 @@ import (
 
 	"github.com/kardianos/service"
 
+	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 	"github.com/erayselim/offveil/offveil-core/internal/appservice"
 )
 
@@ -15,7 +16,11 @@ func elevateIfNeeded(string) error { return nil }
 
 func prepareServiceInstall() error { return nil }
 
-func afterInstall() {}
+func afterInstall() {
+	if err := appdir.EnsureRoot(); err != nil {
+		slog.Warn("setup: could not harden ProgramData dir", "err", err)
+	}
+}
 
 func afterUninstall() {}
 

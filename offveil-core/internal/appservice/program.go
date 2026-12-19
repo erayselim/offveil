@@ -10,11 +10,13 @@ import (
 
 	"github.com/kardianos/service"
 
+	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 	"github.com/erayselim/offveil/offveil-core/internal/cleanup"
 	"github.com/erayselim/offveil/offveil-core/internal/crashlog"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	"github.com/erayselim/offveil/offveil-core/internal/engine"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
+	"github.com/erayselim/offveil/offveil-core/internal/repair"
 )
 
 const (
@@ -39,6 +41,7 @@ type Program struct {
 	serveIPC    func(context.Context) error
 	ipcReady    <-chan struct{}
 	exitProcess func(int)
+	bootCleanup func()
 
 	// stopSCM asks the service manager to stop this process (no UAC / no sudo:
 	// LocalSystem SCM stop, or root launchd unload).
@@ -77,13 +80,31 @@ func (p *Program) requestShutdown() {
 }
 
 func (p *Program) Start(s service.Service) error {
+	// Harden data dir and recover any leftover DNS/NRPT/route state from a
+	// prior crash or power loss before booting into StateStopped.
+	if p.bootCleanup != nil {
+		p.bootCleanup()
+	} else if s != nil {
+		if err := appdir.EnsureRoot(); err != nil {
+			slog.Warn("offveil-core: could not harden data dir", "err", err)
+		}
+		res := repair.LeftoverNetwork()
+		for _, step := range res.Steps {
+			if !step.OK {
+				slog.Warn("offveil-core: boot leftover cleanup step failed", "step", step.Name, "detail", step.Detail)
+			}
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 	p.stopSCM = func() {
-		if err := s.Stop(); err != nil {
+		if err := stopServiceManager(s); err != nil {
 			slog.Warn("offveil-core: service stop failed", "err", err)
-			// Fallback: tear down in-process so the IPC endpoint is released.
+			// Fallback: tear down in-process and exit so the daemon never
+			// lingers as a zombie without an IPC listener.
 			_ = p.Stop(s)
+			p.exitProcess(0)
 		}
 	}
 

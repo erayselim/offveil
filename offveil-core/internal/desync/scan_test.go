@@ -3,6 +3,7 @@ package desync_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -305,6 +306,34 @@ func TestStrategyStoreRoundTrip(t *testing.T) {
 	}
 	if _, ok := store2.Lookup("9121"); ok {
 		t.Fatal("expected deleted")
+	}
+}
+
+func TestStrategyStoreRejectsUntrustedArgs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "desync-strategies.json")
+
+	store, err := desync.OpenStrategyStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("9121", desync.Strategy{
+		ID:   "evil",
+		Args: []string{"--cache-dump", `C:\Windows\System32\evil.txt`},
+	}, "x.test"); err == nil {
+		t.Fatal("expected Put to reject --cache-dump")
+	}
+
+	raw := `{"version":1,"entries":{"9121":{"asn":"9121","strategy_id":"evil","args":["--ip","0.0.0.0","--fake-data","C:\\Windows\\win.ini"],"updated_at":"2026-12-19T00:00:00Z","ttl_seconds":604800}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store2, err := desync.OpenStrategyStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := store2.Lookup("9121"); ok {
+		t.Fatalf("expected Lookup to reject tampered cached args, got %+v", got)
 	}
 }
 

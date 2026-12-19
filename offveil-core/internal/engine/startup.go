@@ -157,6 +157,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	capInfo := capSession.Info()
 	e.captureInfo = &capInfo
 	dnsCfg := offdns.DefaultConfig()
+	dnsCfg.Context = e.sessionContextLocked()
 	dnsCfg.Client, dnsCfg.ApplyLeakGuard = doh, false
 	dnsCfg.NRPTSuffixes = []string{offdns.NRPTCatchAll}
 	// Observation never triggers speculative probes or sibling-host expansion.
@@ -203,7 +204,15 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
 	e.classifyNowLocked()
 
-	identity := <-identityCh
+	var identity netinfo.Info
+	select {
+	case identity = <-identityCh:
+	case <-e.sessionContextLocked().Done():
+		return fail(ipc.CodeEngineFailed, e.sessionContextLocked().Err())
+	}
+	if err := e.sessionContextLocked().Err(); err != nil {
+		return fail(ipc.CodeEngineFailed, err)
+	}
 	if e.policy == nil {
 		e.policy = policy.NewStore()
 	}

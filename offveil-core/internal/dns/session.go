@@ -13,12 +13,13 @@ import (
 type session struct {
 	mu sync.Mutex
 
-	cfg    Config
-	client *DoHClient
-	stub   *Stub
-	guard  *leakGuard
-	nrpt   *nrptGuard
-	listen string
+	cfg                   Config
+	client                *DoHClient
+	stub                  *Stub
+	guard                 *leakGuard
+	nrpt                  *nrptGuard
+	restorePendingOnClose bool
+	listen                string
 
 	serving atomic.Bool
 	errCh   chan error
@@ -26,6 +27,11 @@ type session struct {
 
 // Start brings up the local DoH stub and optional leak guard.
 func Start(cfg Config) (Session, error) {
+	if cfg.Context != nil {
+		if err := cfg.Context.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:53"
 	}
@@ -66,18 +72,25 @@ func Start(cfg Config) (Session, error) {
 		}
 	}()
 
+	if cfg.Context != nil {
+		if err := cfg.Context.Err(); err != nil {
+			_ = s.CloseWithoutSystemRestore()
+			return nil, err
+		}
+	}
+
 	if cfg.ApplyLeakGuard {
 		if cfg.TunLUID == 0 {
-			_ = s.Close()
+			_ = s.CloseWithoutSystemRestore()
 			return nil, fmt.Errorf("dns leak guard requires TunLUID")
 		}
 		g, err := newLeakGuard(cfg.ListenAddr, cfg.TunLUID, cfg.EgressLUID)
 		if err != nil {
-			_ = s.Close()
+			_ = s.CloseWithoutSystemRestore()
 			return nil, err
 		}
 		if err := g.Apply(); err != nil {
-			_ = s.Close()
+			_ = s.CloseWithoutSystemRestore()
 			return nil, err
 		}
 		s.guard = g
@@ -88,10 +101,32 @@ func Start(cfg Config) (Session, error) {
 		)
 	}
 
+	if cfg.Context != nil {
+		if err := cfg.Context.Err(); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+	}
+
 	if len(cfg.NRPTSuffixes) > 0 {
 		n, err := newNRPTGuard(cfg.ListenAddr, cfg.NRPTSuffixes)
+		if err != nil && NRPTPresent() {
+			// A prior crash or partial stop left a pending DNS undo snapshot.
+			// Restore it first so we can capture the real DNS cleanly instead of
+			// starting with s.nrpt == nil and blackholing DNS on Stop.
+			if rerr := RemoveNRPT(); rerr == nil {
+				n, err = newNRPTGuard(cfg.ListenAddr, cfg.NRPTSuffixes)
+			} else {
+				slog.Warn("dns: pending restore cleanup before apply failed", "err", rerr)
+			}
+		}
 		if err != nil {
 			slog.Warn("dns: NRPT apply failed (stub still up; ISP DNS may poison queries)", "err", err)
+			if NRPTPresent() {
+				// System DNS is still steered to our stub from a prior session;
+				// make sure Close() attempts restoration instead of stranding it.
+				s.restorePendingOnClose = true
+			}
 		} else {
 			s.nrpt = n
 		}
@@ -157,12 +192,18 @@ func (s *session) Close() error {
 	s.guard = nil
 	nrpt := s.nrpt
 	s.nrpt = nil
+	restorePending := s.restorePendingOnClose
+	s.restorePendingOnClose = false
 	stub := s.stub
 	s.mu.Unlock()
 
 	var first error
 	if nrpt != nil {
 		if err := nrpt.Close(); err != nil {
+			first = err
+		}
+	} else if restorePending {
+		if err := RemoveNRPT(); err != nil {
 			first = err
 		}
 	}
@@ -178,6 +219,23 @@ func (s *session) Close() error {
 	}
 	slog.Info("dns: stub down")
 	return first
+}
+
+// CloseWithoutSystemRestore tears down only the local stub and DoH client,
+// without reverting OS-wide NRPT/networksetup state owned by a newer session.
+func (s *session) CloseWithoutSystemRestore() error {
+	defer s.client.Close()
+	s.mu.Lock()
+	s.guard = nil
+	s.nrpt = nil
+	s.restorePendingOnClose = false
+	stub := s.stub
+	s.mu.Unlock()
+
+	if stub != nil {
+		return stub.Shutdown()
+	}
+	return nil
 }
 
 // FakeSession is an in-memory Session for unit tests.

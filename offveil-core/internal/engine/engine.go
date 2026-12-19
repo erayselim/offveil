@@ -71,6 +71,10 @@ type Engine struct {
 	sessionGeneration uint64
 	sessionCtx        context.Context
 	sessionCancel     context.CancelFunc
+	// Leaf lock allowing Stop/Repair/CrashCleanup to cancel an in-flight
+	// Start or gateway rebuild before blocking on e.mu.
+	cancelMu     sync.Mutex
+	activeCancel context.CancelFunc
 
 	state             string
 	protection        bool
@@ -314,6 +318,7 @@ func (e *Engine) Start(mode string) (*ipc.Status, *ipc.RPCError) {
 
 // Stop ends protection and runs cleanup hooks.
 func (e *Engine) Stop() (*ipc.Status, *ipc.RPCError) {
+	e.cancelActiveSession()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
@@ -361,6 +366,7 @@ func (e *Engine) stopLocked() (*ipc.Status, *ipc.RPCError) {
 // Repair stops protection if needed, restores leftover DNS/NRPT/adapter
 // state, flushes the resolver cache, and clears learned DPI policy.
 func (e *Engine) Repair() (*ipc.RepairResult, *ipc.RPCError) {
+	e.cancelActiveSession()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
@@ -392,6 +398,7 @@ func (e *Engine) Repair() (*ipc.RepairResult, *ipc.RPCError) {
 
 // CrashCleanup runs best-effort teardown (service stop, panic recovery, SIGINT).
 func (e *Engine) CrashCleanup(reason string) {
+	e.cancelActiveSession()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
