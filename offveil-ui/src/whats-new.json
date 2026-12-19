@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
+  "version": "1.1.1-beta.1",
   "notes": {
-    "tr": "Katmanlı koruma, uygulama bazlı bölünmüş tünelleme (tümü, yalnızca seçili, hariç tut), daha hızlı açılış/bağlanma ve daha düşük bellek kullanımı. Sıkı ağlar için DPI ve tünel kararlılığı güçlendirildi.",
-    "en": "Layered protection, per-app split tunneling (all, only selected, or exclude), faster startup and connection times, and lower memory usage. Improved DPI and tunnel reliability on strict networks."
+    "tr": "Beta: TLS 1.3 HRR uyumluluğu, ByeDPI kararlılığı, soğuk TUN başlatma ve uyku/uyanma toparlanması düzeltildi. Sürümlü uygulamalar için bölünmüş tünelleme ve güvenlik güncellemeleri eklendi.",
+    "en": "Beta: Fixed TLS 1.3 HRR bypass, ByeDPI stability, cold-start TUN retries, and wake recovery. Improved split tunneling for versioned apps and updated Go security dependencies."
   }
 }

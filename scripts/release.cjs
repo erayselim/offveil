@@ -86,6 +86,12 @@ function manifestNames(version) {
     : { windows: "latest.json", mac: "latest-mac.json" };
 }
 
+function releaseBodyPath(version) {
+  const betaBody = path.join(ROOT, ".github/release-body-beta.md");
+  if (isPrerelease(version) && fs.existsSync(betaBody)) return betaBody;
+  return path.join(ROOT, ".github/release-body.md");
+}
+
 function assetNames(version) {
   const prefix = `offveil_${version}`;
   const manifests = manifestNames(version);
@@ -146,7 +152,7 @@ function prepare(dir, tag, repo, bodyFile) {
   }
   const sums = assetNames(version).map((name) => `${sha256(fs.readFileSync(path.join(dir, name)))}  ${name}`).join("\n") + "\n";
   fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), sums);
-  const body = fs.readFileSync(path.join(ROOT, ".github/release-body.md"), "utf8")
+  const body = fs.readFileSync(releaseBodyPath(version), "utf8")
     .replaceAll("{{VERSION}}", version).replaceAll("{{TAG}}", tag)
     .replaceAll("{{DOWNLOAD_BASE}}", `https://github.com/${repo}/releases/download/${tag}`);
   if (/\{\{\w+\}\}/.test(body)) throw new Error("Unresolved release body placeholder");
@@ -201,7 +207,7 @@ async function verifyPublished(tag, repo, dir) {
   const releases = JSON.parse(await fetchBytes(`https://api.github.com/repos/${repo}/releases?per_page=100`)).filter((r) => {
     try { releaseVersion(r.tag_name); return true; } catch { return false; }
   });
-  const sharedPriorVersions = ["v1.0.3", "v1.0.4-beta.1", "v1.0.4-beta.2", "v1.0.4-beta.3", "v1.0.4-beta.4"];
+  const sharedPriorVersions = ["v1.0.3", "v1.0.4-beta.1", "v1.0.4-beta.2", "v1.0.4-beta.3", "v1.0.4-beta.4", "v1.1.0"];
   for (const prior of ["v1.0.0-b4", "v1.0.0-b5", "v1.0.0-mac.3", "v1.0.0-mac.4", "v1.0.0", ...sharedPriorVersions]) {
     const old = JSON.parse(execFileSync("git", ["show", `${prior}:offveil-ui/src-tauri/tauri.conf.json`], { cwd: ROOT, encoding: "utf8" }));
     if (old.plugins.updater.pubkey !== currentKey || compareVersions(version, prior) <= 0) throw new Error(`Incompatible prior client ${prior}`);
@@ -239,4 +245,4 @@ if (require.main === module) {
   else if (mode === "verify-published") verifyPublished(args[0], args[1], args[2]).catch((err) => { console.error(err.message); process.exitCode = 1; });
   else throw new Error("usage: release.cjs check <tag> | verify-updater <payload> <signature> | prepare <tag> <repo> <dir> <body> | beta-pointer <release-dir> <out-dir> <tag> | verify-published <tag> <repo> <dir>");
 }
-module.exports = { checkVersions, compareVersions, assetNames, buildOutputs, manifestNames, isPrerelease, verifyUpdaterSignature, prepare, betaPointer, BETA_POINTER_TAG };
+module.exports = { checkVersions, compareVersions, assetNames, buildOutputs, manifestNames, isPrerelease, releaseBodyPath, verifyUpdaterSignature, prepare, betaPointer, BETA_POINTER_TAG };

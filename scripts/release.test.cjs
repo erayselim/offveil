@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { checkVersions, compareVersions, assetNames, buildOutputs, manifestNames, verifyUpdaterSignature, betaPointer } = require("./release.cjs");
+const { checkVersions, compareVersions, assetNames, buildOutputs, manifestNames, releaseBodyPath, verifyUpdaterSignature, betaPointer } = require("./release.cjs");
 
 function signed(bytes, prehashed = true) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -88,6 +88,13 @@ test("betas never publish a manifest that installed stable clients read", () => 
   assert.deepEqual(manifestNames("1.1.0-beta.1"), { windows: "latest-beta.json", mac: "latest-mac-beta.json" });
   const built = buildOutputs("1.1.0-beta.1");
   assert.ok(built.includes("latest.json") && built.includes("latest-mac.json"));
+});
+
+test("1.1.1 betas follow 1.1.0 and use the separate beta release body", () => {
+  assert.ok(compareVersions("1.1.1-beta.1", "1.1.0") > 0);
+  assert.ok(compareVersions("1.1.1", "1.1.1-beta.1") > 0);
+  assert.equal(path.basename(releaseBodyPath("1.1.1-beta.1")), "release-body-beta.md");
+  assert.equal(path.basename(releaseBodyPath("1.1.1")), "release-body.md");
 });
 
 test("the beta pointer copies the release's Windows manifest", (t) => {
