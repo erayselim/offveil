@@ -50,16 +50,31 @@ pub struct BootstrapInfo {
 }
 
 fn core_in_dir(dir: &Path) -> Option<PathBuf> {
-    for name in ["offveil-core.exe", "offveil-core"] {
+    #[cfg(windows)]
+    let names = ["offveil-core.exe"];
+    #[cfg(not(windows))]
+    let names = ["offveil-core"];
+
+    let canon_dir = dir.canonicalize().ok()?;
+    for name in names {
         let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if let Ok(canon) = candidate.canonicalize() {
+            if canon.starts_with(&canon_dir) {
+                return Some(candidate);
+            }
         }
     }
     None
 }
 
 pub fn resolve_core_path() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
     if let Ok(p) = env::var("OFFVEIL_CORE_PATH") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -67,31 +82,35 @@ pub fn resolve_core_path() -> Option<PathBuf> {
         }
     }
 
-    // Fast path: installed bundles place offveil-core right beside the UI exe
-    // (Windows) or in Contents/Resources (macOS). Short-circuit before walking
-    // ancestor/cwd dev directories.
+    // Installed bundles place offveil-core right beside the UI exe (Windows)
+    // or in Contents/Resources (macOS). Release builds trust only this path
+    // (and the root-owned macOS LaunchDaemon location) before elevation.
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if let Some(found) = core_in_dir(dir)
-                .or_else(|| core_in_dir(&dir.join("offveil-core")))
-                .or_else(|| {
-                    dir.parent()
-                        .and_then(|contents| core_in_dir(&contents.join("Resources")))
-                })
-            {
+            if let Some(found) = core_in_dir(dir).or_else(|| {
+                dir.parent()
+                    .and_then(|contents| core_in_dir(&contents.join("Resources")))
+            }) {
                 return Some(found);
             }
-            for ancestor in dir.ancestors().skip(1) {
-                let core_dir = ancestor.join("offveil-core");
-                if let Some(found) =
-                    core_in_dir(&core_dir).or_else(|| core_in_dir(&core_dir.join("dist")))
-                {
+            #[cfg(debug_assertions)]
+            {
+                if let Some(found) = core_in_dir(&dir.join("offveil-core")) {
                     return Some(found);
+                }
+                for ancestor in dir.ancestors().skip(1) {
+                    let core_dir = ancestor.join("offveil-core");
+                    if let Some(found) =
+                        core_in_dir(&core_dir).or_else(|| core_in_dir(&core_dir.join("dist")))
+                    {
+                        return Some(found);
+                    }
                 }
             }
         }
     }
 
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = env::current_dir() {
         for dir in [
             cwd.clone(),
@@ -108,14 +127,18 @@ pub fn resolve_core_path() -> Option<PathBuf> {
         }
     }
 
+    #[cfg(all(windows, debug_assertions))]
     if let Ok(pf) = env::var("ProgramFiles") {
         if let Some(found) = core_in_dir(&PathBuf::from(pf).join("offveil")) {
             return Some(found);
         }
     }
-    let darwin_core = PathBuf::from("/Library/Application Support/offveil/offveil-core");
-    if darwin_core.is_file() {
-        return Some(darwin_core);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(found) = core_in_dir(Path::new("/Library/Application Support/offveil")) {
+            return Some(found);
+        }
     }
 
     None
@@ -344,7 +367,7 @@ pub fn probe() -> BootstrapInfo {
 
 /// Make the core reachable. `StartService` first; elevate `setup` only if the
 /// service is missing or its DACL rejects start.
-pub fn ensure_service() -> Result<BootstrapInfo, String> {
+pub fn ensure_service(parent_hwnd: Option<isize>) -> Result<BootstrapInfo, String> {
     // A live socket alone does not establish a valid installation. A legacy
     // daemon can still answer after its canonical files disappeared; bypassing
     // start_installed here would return NeedsInstall without ever asking setup.
@@ -355,13 +378,12 @@ pub fn ensure_service() -> Result<BootstrapInfo, String> {
     }
 
     let core = resolve_core_path().ok_or_else(|| {
-        "offveil-core bulunamadı. OFFVEIL_CORE_PATH ayarlayın veya core'u UI yanına koyun."
-            .to_string()
+        "offveil-core bulunamadı. Uygulamayı yeniden kurun.".to_string()
     })?;
 
     // The elevated installer quiesces the previous launchd job and restores
     // network state before replacing the payload, even if old IPC is stuck.
-    elevate_setup(&core)?;
+    elevate_setup(&core, parent_hwnd)?;
     #[cfg(target_os = "macos")]
     {
         *PAYLOAD_STALE.lock().unwrap() = None;
@@ -431,19 +453,43 @@ pub fn stop_for_update() -> Result<(), String> {
     darwin::stop_launchd()
 }
 
-fn elevate_setup(core: &Path) -> Result<(), String> {
+fn elevate_setup(core: &Path, parent_hwnd: Option<isize>) -> Result<(), String> {
+    let _dialog_guard = crate::begin_native_dialog();
     #[cfg(windows)]
     {
         use std::mem::size_of;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{
-            CloseHandle, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         use windows_sys::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+        if hr < 0 && hr != RPC_E_CHANGED_MODE {
+            return Err(format!("elevate: CoInitializeEx {hr:#x}"));
+        }
 
         let file: Vec<u16> = core
             .as_os_str()
@@ -456,6 +502,9 @@ fn elevate_setup(core: &Path) -> Result<(), String> {
         let mut info = unsafe { std::mem::zeroed::<SHELLEXECUTEINFOW>() };
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        if let Some(hwnd) = parent_hwnd {
+            info.hwnd = hwnd as *mut std::ffi::c_void;
+        }
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
@@ -493,11 +542,12 @@ fn elevate_setup(core: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = parent_hwnd;
         darwin::elevate_setup(core)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = core;
+        let _ = (core, parent_hwnd);
         Err("Bu platformda servis kurulumu yok".into())
     }
 }

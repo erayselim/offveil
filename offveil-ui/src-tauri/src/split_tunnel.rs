@@ -18,14 +18,6 @@ const MAX_PATH_BYTES: usize = 4096;
 
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
-struct DialogGuard;
-
-impl Drop for DialogGuard {
-    fn drop(&mut self) {
-        crate::NATIVE_DIALOG_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 pub fn default_config() -> SplitTunnelConfig {
     SplitTunnelConfig {
         version: CURRENT_VERSION,
@@ -403,9 +395,7 @@ fn is_offveil_binary(cleaned_path: &str, is_windows: bool) -> bool {
 // ---------------------------------------------------------------------------
 
 pub fn pick_apps(app: AppHandle) -> Result<Vec<SplitTunnelApp>, String> {
-    crate::NATIVE_DIALOG_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
-    crate::cancel_blur_hide();
-    let _guard = DialogGuard;
+    let _guard = crate::begin_native_dialog();
 
     let mut dialog = app.dialog().file();
     #[cfg(windows)]
@@ -1020,7 +1010,41 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
 fn read_c_ansi(data: &[u8], off: usize) -> Option<String> {
     let slice = data.get(off..)?;
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    Some(String::from_utf8_lossy(&slice[..end]).into_owned())
+    let bytes = &slice[..end];
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+        let needed = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = unsafe {
+                MultiByteToWideChar(
+                    CP_ACP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    wide.as_mut_ptr(),
+                    needed,
+                )
+            };
+            if written > 0 {
+                return Some(String::from_utf16_lossy(&wide[..written as usize]));
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
 #[cfg(any(windows, test))]
@@ -1283,31 +1307,38 @@ where
 {
     let parsed = parse_lnk_bytes(raw)?;
 
-    let mut target = if !parsed.force_no_link_info {
-        parsed.link_info_path.clone()
-    } else {
-        None
-    };
-
-    if target.is_none() {
-        if let Some(env_raw) = &parsed.env_target {
-            let expanded = expand_windows_env_vars(env_raw, &env_lookup);
-            if !expanded.is_empty() {
-                target = Some(expanded);
+    let mut candidates = Vec::new();
+    if !parsed.force_no_link_info {
+        if let Some(p) = &parsed.link_info_path {
+            if !p.is_empty() {
+                candidates.push(p.clone());
+            }
+        }
+    }
+    if let Some(env_raw) = &parsed.env_target {
+        let expanded = expand_windows_env_vars(env_raw, &env_lookup);
+        if !expanded.is_empty() {
+            candidates.push(expanded);
+        }
+    }
+    if let Some(rel) = &parsed.relative_path {
+        if let Some(parent) = lnk_path.parent() {
+            let joined = parent.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            let s = joined.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                candidates.push(s);
             }
         }
     }
 
-    if target.is_none() {
-        if let Some(rel) = &parsed.relative_path {
-            if let Some(parent) = lnk_path.parent() {
-                let joined = parent.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
-                target = Some(joined.to_string_lossy().into_owned());
-            }
-        }
-    }
-
-    let raw_target = target?;
+    // Prefer the first candidate that exists on disk (e.g. Unicode env_target
+    // over a codepage-mismatched ANSI LinkInfo path), falling back to the first
+    // valid candidate for synthetic/unit-test paths.
+    let raw_target = candidates
+        .iter()
+        .find(|c| Path::new(c).exists())
+        .or_else(|| candidates.first())?
+        .clone();
     let cleaned = clean_windows_path(&raw_target).ok()?;
 
     if let Some(args) = &parsed.arguments {

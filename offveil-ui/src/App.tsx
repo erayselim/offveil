@@ -317,6 +317,10 @@ export default function App() {
   const [resetOpen, setResetOpen] = useState(false);
   const [resetHint, setResetHint] = useState(false);
   const statusRequestRef = useRef<Promise<Status | null> | null>(null);
+  const statusEpochRef = useRef(0);
+  const statusErrorRef = useRef(false);
+  const splitTunnelRef = useRef<SplitTunnelConfig>(splitTunnel);
+  splitTunnelRef.current = splitTunnel;
   const splitTunnelSaveSeqRef = useRef(0);
   const splitTunnelSavingRef = useRef(false);
   const resetHintTimer = useRef<number | null>(null);
@@ -333,6 +337,7 @@ export default function App() {
   });
 
   const fail = (e: unknown) => {
+    statusErrorRef.current = false;
     setError(String(e));
   };
 
@@ -433,7 +438,9 @@ export default function App() {
     try {
       const cfg = await getSplitTunnel();
       if (!splitTunnelSavingRef.current && splitTunnelSaveSeqRef.current === seq) {
-        setSplitTunnelState(cfg);
+        setSplitTunnelState((prev) =>
+          JSON.stringify(prev) === JSON.stringify(cfg) ? prev : cfg,
+        );
       }
     } catch {
       /* keep current state */
@@ -464,21 +471,29 @@ export default function App() {
 
   const refreshStatus = useCallback(() => {
     if (statusRequestRef.current) return statusRequestRef.current;
+    const epoch = statusEpochRef.current;
     const request = (async () => {
       try {
         const s = await invoke<Status>("get_status");
+        if (statusEpochRef.current !== epoch) return null;
         setStatus(s);
-        setError(null);
+        if (statusErrorRef.current) {
+          statusErrorRef.current = false;
+          setError(null);
+        }
         setPhase("ready");
         return s;
       } catch (e) {
+        if (statusEpochRef.current !== epoch) return null;
         const msg = String(e);
         if (msg.includes("not_connected")) {
           const b = await invoke<BootstrapInfo>("probe_bootstrap");
+          if (statusEpochRef.current !== epoch) return null;
           setBootstrap(b);
           setStatus(null);
           setPhase(requiresAdminSetup(b) ? "setup" : "ready");
         } else {
+          statusErrorRef.current = true;
           setError(msg);
           setPhase("error");
         }
@@ -543,7 +558,7 @@ export default function App() {
     if (splitTunnelSavingRef.current) return;
     if (statusSplitMode === undefined || statusSplitCount === undefined) return;
     if (
-      !splitTunnelSummaryMatches(splitTunnel, {
+      !splitTunnelSummaryMatches(splitTunnelRef.current, {
         mode: statusSplitMode,
         app_count: statusSplitCount,
       })
@@ -553,7 +568,6 @@ export default function App() {
   }, [
     statusSplitMode,
     statusSplitCount,
-    splitTunnel,
     refreshSplitTunnel,
   ]);
 
@@ -566,8 +580,10 @@ export default function App() {
   }, []);
 
   async function onInstall() {
+    statusEpochRef.current += 1;
     setBusy(true);
     setBusyKind("connect");
+    statusErrorRef.current = false;
     setError(null);
     const started = Date.now();
     try {
@@ -592,9 +608,11 @@ export default function App() {
 
   async function onToggle() {
     if (busy) return;
+    statusEpochRef.current += 1;
     const next = !(status?.protection ?? false);
     setBusy(true);
     setBusyKind(next ? "connect" : "disconnect");
+    statusErrorRef.current = false;
     setError(null);
     const started = Date.now();
     try {
@@ -618,8 +636,10 @@ export default function App() {
   }
 
   async function onRefresh() {
+    statusEpochRef.current += 1;
     setBusy(true);
     setBusyKind("refresh");
+    statusErrorRef.current = false;
     setError(null);
     const started = Date.now();
     try {
@@ -744,9 +764,11 @@ export default function App() {
 
   async function onRevert() {
     if (busy) return;
+    statusEpochRef.current += 1;
     setResetOpen(false);
     setBusy(true);
     setBusyKind("reset");
+    statusErrorRef.current = false;
     setError(null);
     const started = Date.now();
     try {

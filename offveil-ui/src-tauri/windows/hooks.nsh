@@ -36,15 +36,21 @@
   nsExec::ExecToLog "sc.exe sdset offveil-core $\"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRRC;;;AU)$\""
   ; Quoted path is required — unquoted Program Files paths never launch.
   ; HKCU so the installing user gets autostart without a second instance from HKLM.
+  ; perMachine installs run under `SetShellVarContext all`, where $APPDATA resolves
+  ; to C:\ProgramData; switch to `current` to read the user's Roaming marker.
   DetailPrint "offveil: enable start on login (default on, skip if user opted out)"
+  SetShellVarContext current
   IfFileExists "$APPDATA\com.offveil.app\autostart-disabled" postinstall_disable_autostart
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil" '"$INSTDIR\${MAINBINARYNAME}.exe" --tray'
-    WriteRegBin HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil" 020000000000000000000000
+    ${If} $UpdateMode <> 1
+      WriteRegBin HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil" 020000000000000000000000
+    ${EndIf}
     Goto postinstall_autostart_done
   postinstall_disable_autostart:
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil"
   postinstall_autostart_done:
+  SetShellVarContext all
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil-ui"
 !macroend
@@ -66,20 +72,27 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  DetailPrint "offveil: removing login autostart"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil-ui"
-  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
-  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"
-  DetailPrint "offveil: removing %ProgramData%\offveil"
-  ReadEnvStr $0 ProgramData
-  StrCmp $0 "" postuninstall_done
-  IfFileExists "$0\offveil" 0 postuninstall_legacy
-    RMDir /r "$0\offveil"
-  postuninstall_legacy:
-  IfFileExists "$0\Offveil" 0 postuninstall_done
-    RMDir /r "$0\Offveil"
+  ${If} $UpdateMode <> 1
+    DetailPrint "offveil: removing login autostart"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "offveil-ui"
+    DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
+    DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"
+  ${EndIf}
+  ; Preserve %ProgramData%\offveil (including split-tunnel config) on upgrades
+  ; and unless the user opted to delete application data during uninstall.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    DetailPrint "offveil: removing %ProgramData%\offveil"
+    ReadEnvStr $0 ProgramData
+    StrCmp $0 "" postuninstall_done
+    IfFileExists "$0\offveil" 0 postuninstall_legacy
+      RMDir /r "$0\offveil"
+    postuninstall_legacy:
+    IfFileExists "$0\Offveil" 0 postuninstall_done
+      RMDir /r "$0\Offveil"
+  ${EndIf}
   postuninstall_done:
 !macroend

@@ -222,6 +222,9 @@ export function useAppUpdates({
 
   const closeDialog = useCallback(() => {
     if (phaseRef.current === "installing") return;
+    if (phaseRef.current === "downloading") {
+      installAfterRef.current = false;
+    }
     setDialogOpen(false);
   }, []);
 

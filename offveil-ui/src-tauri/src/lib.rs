@@ -12,7 +12,7 @@ mod tray_icon;
 
 use core_ipc::{DiagnosticsBundle, SplitTunnelApp, SplitTunnelConfig, Status, TestReport};
 use service::BootstrapInfo;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -28,7 +28,39 @@ pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
 static BLUR_HIDE: AtomicBool = AtomicBool::new(false);
 /// Blur-to-tray only after the window has been focused once (avoids hiding on launch).
 static EVER_FOCUSED: AtomicBool = AtomicBool::new(false);
-pub(crate) static NATIVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_DIALOG_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct NativeDialogGuard;
+
+impl Drop for NativeDialogGuard {
+    fn drop(&mut self) {
+        NATIVE_DIALOG_DEPTH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn begin_native_dialog() -> NativeDialogGuard {
+    NATIVE_DIALOG_DEPTH.fetch_add(1, Ordering::SeqCst);
+    cancel_blur_hide();
+    NativeDialogGuard
+}
+
+pub(crate) fn native_dialog_active() -> bool {
+    NATIVE_DIALOG_DEPTH.load(Ordering::SeqCst) > 0
+}
+
+pub(crate) fn strip_windows_verbatim(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
 /// Started with --tray / --minimized; do not auto-show after first paint.
 static START_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// WebView has finished its first document load (safe to uncloak).
@@ -70,9 +102,23 @@ async fn probe_bootstrap() -> BootstrapInfo {
         })
 }
 
+fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        app.get_webview_window("main")
+            .and_then(|win| win.hwnd().ok().map(|h| h.0 as isize))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
 #[tauri::command]
-async fn ensure_service() -> Result<BootstrapInfo, String> {
-    let result = run_blocking(service::ensure_service).await;
+async fn ensure_service(app: AppHandle) -> Result<BootstrapInfo, String> {
+    let parent_hwnd = main_window_hwnd(&app);
+    let result = run_blocking(move || service::ensure_service(parent_hwnd)).await;
     if let Err(ref error) = result {
         diagnostics::record_error("setup", error);
     }
@@ -102,8 +148,14 @@ async fn get_status() -> Result<Status, String> {
 
 #[tauri::command]
 async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String> {
+    if QUITTING.load(Ordering::SeqCst) {
+        return Err("Uygulama kapanıyor".into());
+    }
     let config_dir = split_tunnel::config_dir(&app);
     let result = run_blocking(move || {
+        if QUITTING.load(Ordering::SeqCst) {
+            return Err("Uygulama kapanıyor".into());
+        }
         if enabled {
             service::start_installed()?;
             split_tunnel::sync_pending_in_dir(&config_dir);
@@ -134,8 +186,14 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
 
 #[tauri::command]
 async fn restart_protection(app: AppHandle) -> Result<Status, String> {
+    if QUITTING.load(Ordering::SeqCst) {
+        return Err("Uygulama kapanıyor".into());
+    }
     let config_dir = split_tunnel::config_dir(&app);
     let result = run_blocking(move || {
+        if QUITTING.load(Ordering::SeqCst) {
+            return Err("Uygulama kapanıyor".into());
+        }
         service::start_installed()?;
         split_tunnel::sync_pending_in_dir(&config_dir);
         core_ipc::restart()
@@ -148,8 +206,13 @@ async fn restart_protection(app: AppHandle) -> Result<Status, String> {
 }
 
 #[tauri::command]
-async fn revert_network() -> Result<Status, String> {
-    run_blocking(|| {
+async fn revert_network(app: AppHandle) -> Result<Status, String> {
+    if QUITTING.load(Ordering::SeqCst) {
+        return Err("Uygulama kapanıyor".into());
+    }
+    autoconnect::cancel_pending();
+    let parent_hwnd = main_window_hwnd(&app);
+    run_blocking(move || {
         if core_ipc::is_reachable() {
             match core_ipc::repair() {
                 Ok(s) => return Ok(s),
@@ -166,7 +229,7 @@ async fn revert_network() -> Result<Status, String> {
         match service::start_installed() {
             Ok(()) => {}
             Err(e) if service::is_needs_install(&e) => {
-                service::ensure_service()?;
+                service::ensure_service(parent_hwnd)?;
             }
             Err(e) => return Err(e),
         }
@@ -281,8 +344,13 @@ fn path_under_diag_root(canon: &std::path::Path) -> bool {
 fn open_folder(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer")
-            .arg(path)
+        let display_path = strip_windows_verbatim(path);
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|r| std::path::PathBuf::from(r).join("explorer.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("explorer.exe"));
+        std::process::Command::new(explorer)
+            .arg(display_path)
             .spawn()
             .map_err(|e| format!("explorer: {e}"))?;
         Ok(())
@@ -314,6 +382,7 @@ async fn core_path() -> Option<String> {
 
 #[tauri::command]
 async fn prepare_update() -> Result<(), String> {
+    autoconnect::cancel_pending();
     #[cfg(target_os = "macos")]
     QUITTING.store(true, Ordering::SeqCst);
     let result = run_blocking(|| {
@@ -322,8 +391,10 @@ async fn prepare_update() -> Result<(), String> {
         #[cfg(not(target_os = "macos"))]
         {
             if core_ipc::is_reachable() {
-                let _ = core_ipc::stop();
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                if core_ipc::shutdown().is_err() {
+                    let _ = core_ipc::stop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(600));
             }
             Ok(())
         }
@@ -650,19 +721,25 @@ fn dismiss_webview(window: &tauri::WebviewWindow) {
     DISMISSING.store(true, Ordering::SeqCst);
     let gen = bump_gen();
     page_fade(window, true);
-    let window = window.clone();
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(REVEAL_MS));
-        if current_gen() != gen || QUITTING.load(Ordering::SeqCst) {
-            return;
-        }
-        page_set_hidden_now(&window, true);
-        set_dwm_cloaked(&window, true);
-        let _ = window.hide();
-        apply_native_chrome(&window);
-        let _ = window.set_skip_taskbar(true);
-        DISMISSING.store(false, Ordering::SeqCst);
-        set_webview_memory_target(&window, true, gen);
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if current_gen() != gen || QUITTING.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(window) = app_for_main.get_webview_window(&label) {
+                page_set_hidden_now(&window, true);
+                set_dwm_cloaked(&window, true);
+                let _ = window.hide();
+                apply_native_chrome(&window);
+                let _ = window.set_skip_taskbar(true);
+                DISMISSING.store(false, Ordering::SeqCst);
+                set_webview_memory_target(&window, true, gen);
+            }
+        });
     });
 }
 
@@ -703,6 +780,7 @@ fn position_over_tray(win: &tauri::WebviewWindow) {
 }
 
 fn show_main(app: &AppHandle) {
+    START_HIDDEN.store(false, Ordering::SeqCst);
     cancel_blur_hide();
     if let Some(win) = app.get_webview_window("main") {
         position_over_tray(&win);
@@ -756,17 +834,20 @@ fn schedule_blur_hide(app: AppHandle) {
     BLUR_HIDE.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(180));
-        if !BLUR_HIDE.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        if QUITTING.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(win) = app.get_webview_window("main") {
-            if !win.is_focused().unwrap_or(false) {
-                dismiss_webview(&win);
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !BLUR_HIDE.swap(false, Ordering::SeqCst) {
+                return;
             }
-        }
+            if QUITTING.load(Ordering::SeqCst) || native_dialog_active() {
+                return;
+            }
+            if let Some(win) = app_for_main.get_webview_window("main") {
+                if !win.is_focused().unwrap_or(false) {
+                    dismiss_webview(&win);
+                }
+            }
+        });
     });
 }
 
@@ -851,24 +932,34 @@ fn autoconnect_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
     autoconnect::set_enabled(&app, enabled)
 }
 
+fn stop_core_for_exit() {
+    autoconnect::cancel_pending();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = service::stop_for_update() {
+        eprintln!("offveil quit: {error}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    if core_ipc::is_reachable() {
+        let _ = core_ipc::shutdown();
+        // Brief wait for the service manager to release the transport.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
 /// Stop offveil-core (protection + demand-start service), then exit the UI.
 fn quit_with_core(app: &AppHandle) {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let hide_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = hide_app.get_webview_window("main") {
+            dismiss_webview(&win);
+        }
+    });
     let app = app.clone();
     std::thread::spawn(move || {
-        autoconnect::cancel_pending();
-        #[cfg(target_os = "macos")]
-        if let Err(error) = service::stop_for_update() {
-            eprintln!("offveil quit: {error}");
-        }
-        #[cfg(not(target_os = "macos"))]
-        if core_ipc::is_reachable() {
-            let _ = core_ipc::shutdown();
-            // Brief wait for the service manager to release the transport.
-            std::thread::sleep(std::time::Duration::from_millis(400));
-        }
+        stop_core_for_exit();
         app.exit(0);
     });
 }
@@ -879,7 +970,21 @@ pub fn run() {
     let start_hidden = wants_tray_start();
     START_HIDDEN.store(start_hidden, Ordering::SeqCst);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Must be registered first so secondary instances hand off args and exit
+    // before initializing another tray icon, WebView, or autoconnect loop.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        if argv.iter().any(|a| a == "--tray" || a == "--minimized") {
+            return;
+        }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main(&handle);
+        });
+    }));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1007,7 +1112,7 @@ pub fn run() {
                 }
                 if EVER_FOCUSED.load(Ordering::SeqCst)
                     && !QUITTING.load(Ordering::SeqCst)
-                    && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst)
+                    && !native_dialog_active()
                 {
                     schedule_blur_hide(window.app_handle().clone());
                 }
@@ -1026,19 +1131,32 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building offveil UI")
-        .run(|_app, event| {
-            if let RunEvent::ExitRequested { api, code, .. } = event {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, code, .. } => {
                 // Tray hide must not quit; only explicit quit (code Some) exits.
                 if code.is_none() {
                     api.prevent_exit();
                 }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                show_main(app);
+            }
+            RunEvent::Exit => {
+                // Ensure Cmd+Q or OS-initiated termination never leaves offveil-core running.
+                if !QUITTING.swap(true, Ordering::SeqCst) {
+                    stop_core_for_exit();
+                }
+            }
+            _ => {
+                let _ = app;
             }
         });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{diag_allow_root, path_under_diag_root};
+    use super::{diag_allow_root, path_under_diag_root, strip_windows_verbatim};
     use std::path::Path;
 
     #[test]
@@ -1056,5 +1174,22 @@ mod tests {
     fn diag_allowlist_rejects_other_trees() {
         assert!(!path_under_diag_root(Path::new("/tmp")));
         assert!(!path_under_diag_root(Path::new(r"C:\Windows")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_removes_extended_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\eray\Downloads")),
+            Path::new(r"C:\Users\eray\Downloads")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\file.zip")),
+            Path::new(r"\\server\share\file.zip")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"C:\ProgramData\offveil")),
+            Path::new(r"C:\ProgramData\offveil")
+        );
     }
 }
