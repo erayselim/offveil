@@ -69,6 +69,12 @@ func newDirectProbe(egress string, resolve func(context.Context, string) (netip.
 	}
 }
 
+func newDirectTLS12Probe(egress string, resolve func(context.Context, string) (netip.Addr, error)) DirectProbe {
+	return func(ctx context.Context, host string) tunnel.FailSignal {
+		return tunnel.ProbeDirectTLS12(ctx, egress, resolve, host)
+	}
+}
+
 // newDirectQUICProbe checks DNS HTTPS/SVCB for h3 support via DoH first so
 // TCP-only hosts are skipped (FailConfig) instead of causing false positives.
 func newDirectQUICProbe(egress string, doh *offdns.DoHClient, resolve func(context.Context, string) (netip.Addr, error)) DirectProbe {
@@ -88,6 +94,10 @@ func newDirectQUICProbe(egress string, doh *offdns.DoHClient, resolve func(conte
 }
 
 func measure(ctx context.Context, probe DirectProbe, host, group string) HostCheck {
+	return measurePath(ctx, probe, host, group, "direct")
+}
+
+func measurePath(ctx context.Context, probe DirectProbe, host, group, path string) HostCheck {
 	start := time.Now()
 	sig := probe(ctx, host)
 	took := time.Since(start)
@@ -95,7 +105,7 @@ func measure(ctx context.Context, probe DirectProbe, host, group string) HostChe
 	if sig.Class == tunnel.FailOK && took >= slowHandshake {
 		class = "slow"
 	}
-	return HostCheck{Host: host, Group: group, Path: "direct", Class: class, MS: took.Milliseconds()}
+	return HostCheck{Host: host, Group: group, Path: path, Class: class, MS: took.Milliseconds()}
 }
 
 func measureQUIC(ctx context.Context, probe DirectProbe, host, group string) HostCheck {
@@ -120,6 +130,10 @@ func filtered(class string) bool {
 // parallel on the physical interface, measuring both TLS and QUIC Initial
 // filtering without hardcoding any application or site.
 func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification {
+	return classifyNetworkFull(ctx, probe, nil, quicProbe, controls, groups)
+}
+
+func classifyNetworkFull(ctx context.Context, probe, tls12Probe, quicProbe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification {
 	ctx, cancel := context.WithTimeout(ctx, classifyBudget)
 	defer cancel()
 	type job struct{ host, group string }
@@ -132,7 +146,15 @@ func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls
 			jobs = append(jobs, job{group.ProbeHosts[0], group.ID})
 		}
 	}
-	checks := make([]HostCheck, len(jobs))
+	var tls12Jobs []job
+	if tls12Probe != nil {
+		for _, group := range groups {
+			if len(group.TLS12Hosts) > 0 {
+				tls12Jobs = append(tls12Jobs, job{group.TLS12Hosts[0], group.ID})
+			}
+		}
+	}
+	checks := make([]HostCheck, len(jobs)+len(tls12Jobs))
 	var quicRaw []HostCheck
 	if quicProbe != nil {
 		quicRaw = make([]HostCheck, len(jobs))
@@ -144,12 +166,16 @@ func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls
 			wg.Go(func() { quicRaw[i] = measureQUIC(ctx, quicProbe, j.host, j.group) })
 		}
 	}
+	for i, j := range tls12Jobs {
+		idx := len(jobs) + i
+		wg.Go(func() { checks[idx] = measurePath(ctx, tls12Probe, j.host, j.group, "direct_tls12") })
+	}
 	wg.Wait()
 	out := Classification{DPI: DPIUnknown, CheckedAt: time.Now().UTC().Format(time.RFC3339), Checks: checks}
 	controlsOK, canaries, blocked := 0, 0, 0
 	tlsOK := make(map[string]bool, len(checks))
 	for _, check := range checks {
-		if check.Class == string(tunnel.FailOK) {
+		if check.Class == string(tunnel.FailOK) && check.Path == "direct" {
 			tlsOK[check.Host] = true
 		}
 		if check.Group == "" {
@@ -174,20 +200,36 @@ func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls
 		out.DPI = DPINone
 	}
 	if quicProbe != nil {
+		controlQUICOK, canaryQUICBlocked := 0, 0
 		for _, qc := range quicRaw {
 			if qc.Class == string(tunnel.FailConfig) {
 				continue
 			}
 			out.QUICChecks = append(out.QUICChecks, qc)
-			if out.DPI == DPIOffline || !filtered(qc.Class) {
+			if out.DPI == DPIOffline {
 				continue
 			}
-			// A control host's QUIC failure counts only when its TCP/TLS check
-			// succeeded, ruling out an origin outage. A canary host's QUIC
-			// failure counts whenever the network is online.
-			if qc.Group != "" || tlsOK[qc.Host] {
+			if qc.Group == "" {
+				if qc.Class == string(tunnel.FailOK) {
+					controlQUICOK++
+				} else if filtered(qc.Class) && tlsOK[qc.Host] {
+					// A control host's QUIC failure counts only when its TCP/TLS
+					// check succeeded, ruling out an origin outage.
+					out.QUICFiltered = true
+				}
+				continue
+			}
+			if filtered(qc.Class) {
+				canaryQUICBlocked++
 				out.QUICFiltered = true
 			}
+		}
+		// Selective QUIC blocking on a canary while neutral controls pass QUIC
+		// proves per-destination SNI filtering even if a TLS 1.3 handshake
+		// slipped past the middlebox. Global UDP/443 blocks (controlQUICOK == 0)
+		// remain DPINone so non-censoring firewalls do not trigger the TCP layer.
+		if out.DPI == DPINone && controlQUICOK > 0 && canaryQUICBlocked > 0 {
+			out.DPI = DPIPresent
 		}
 	}
 	return out

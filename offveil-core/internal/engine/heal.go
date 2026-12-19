@@ -5,8 +5,10 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/capture"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
+	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/netwatch"
 	"github.com/erayselim/offveil/offveil-core/internal/power"
 	"github.com/erayselim/offveil/offveil-core/internal/probe"
@@ -17,6 +19,13 @@ const (
 	healMinInterval         = 8 * time.Second
 	healSettleDelay         = 1500 * time.Millisecond
 	powerResumeProbeTimeout = 4 * time.Second
+)
+
+// Bounded offline-settle timings when wake/network events fire before Wi-Fi
+// finishes re-associating. Package vars so unit tests can keep runs fast.
+var (
+	healOfflineWaitMax      = 12 * time.Second
+	healOfflinePollInterval = time.Second
 )
 
 // HealInfo is reliability diagnostics (status.heal; UI may ignore).
@@ -118,33 +127,62 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 		return
 	}
 	netFn := e.networkLookupLocked(true)
+	takeSnapshot := e.takeSnapshot
 	e.mu.Unlock()
 
-	nctx, ncancel := context.WithTimeout(ctx, 5*time.Second)
-	ni := netFn(nctx)
-	ncancel()
+	ni, online := e.waitForOnlineNetwork(ctx, generation, session, netFn, takeSnapshot)
 
 	e.mu.Lock()
 	if generation != e.lifecycleGeneration || !e.currentSessionLocked(session) {
 		e.mu.Unlock()
 		return
 	}
+	if !online {
+		// Never tear down the session while no physical egress exists:
+		// stopLocked() would kill netwatch and strand protection in StateStopped.
+		// Keep watchers alive and let netwatch trigger recovery once Wi-Fi/NIC returns.
+		e.healDeferredOffline = true
+		e.classification = &Classification{DPI: DPIOffline, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+		e.recordFailureLocked(diag.Failure{
+			Component:         "engine",
+			Event:             "heal_deferred_offline",
+			Reason:            reason,
+			FingerprintBefore: e.networkFingerprint,
+			FingerprintAfter:  ni.Fingerprint,
+		})
+		e.refreshNetworkStatusLocked()
+		e.publishOperationLocked("")
+		e.mu.Unlock()
+		slog.Info("engine: self-heal deferred (still offline after wake/change)", "reason", reason, "fp", ni.Fingerprint)
+		return
+	}
 	if e.policy != nil {
 		e.policy.ObserveNetwork(ni)
 	}
+	deferred := e.healDeferredOffline
 	// Revalidate after settling: a reverted change or a relay ASN update must
-	// not tear down a working physical binding. On power_resume, also skip dark
-	// wake notifications when network identity, egress binding, components, and
-	// a quick control probe are all healthy.
+	// not tear down a working physical binding. On power_resume (or after an
+	// earlier deferred-offline wake), skip rebuilding only when network
+	// identity, egress binding, components, and a quick control probe are all healthy.
 	changed := e.physicalNetworkChangedLocked(ni.Fingerprint)
-	if reason != "power_resume" && !changed {
+	if reason != "power_resume" && !changed && !deferred {
 		e.mu.Unlock()
 		slog.Info("engine: self-heal skipped (network identity unchanged)", "reason", reason)
 		return
 	}
-	if reason == "power_resume" && !changed {
+	if (reason == "power_resume" || deferred) && !changed {
 		e.mu.Unlock()
 		if e.powerResumeHealthy(ctx, generation, session, ni.Fingerprint) {
+			e.mu.Lock()
+			if generation == e.lifecycleGeneration && e.currentSessionLocked(session) {
+				e.healDeferredOffline = false
+				if e.classification != nil && e.classification.DPI == DPIOffline {
+					e.classification.DPI = DPIPresent
+					e.reclassify = true
+					e.refreshNetworkStatusLocked()
+				}
+			}
+			e.mu.Unlock()
 			slog.Info("engine: self-heal skipped (power resume healthy)", "reason", reason)
 			return
 		}
@@ -154,6 +192,7 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 			return
 		}
 	}
+	e.healDeferredOffline = false
 	if reason == "power_resume" {
 		e.resetDNSCacheLocked()
 	}
@@ -199,6 +238,61 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 	if st != nil {
 		slog.Info("engine: self-heal done", "reason", reason, "state", st.State, "hint", st.OutboundHint)
 	}
+}
+
+func hasUsableEgressSnapshot(takeSnapshot func() (*capture.Snapshot, error)) bool {
+	if takeSnapshot == nil {
+		return true
+	}
+	snap, err := takeSnapshot()
+	return err == nil && snap != nil && snap.Egress != nil && snap.Egress.Name != "" && snap.Egress.IPv4 != ""
+}
+
+// waitForOnlineNetwork probes network identity and physical egress, waiting up
+// to healOfflineWaitMax when the OS reports offline right after wake/roam.
+func (e *Engine) waitForOnlineNetwork(ctx context.Context, generation, session uint64, netFn NetInfoFunc, takeSnapshot func() (*capture.Snapshot, error)) (netinfo.Info, bool) {
+	probeOnce := func() (netinfo.Info, bool) {
+		nctx, ncancel := context.WithTimeout(ctx, 5*time.Second)
+		ni := netFn(nctx)
+		ncancel()
+		if ni.Fingerprint == "offline" {
+			return ni, false
+		}
+		if !hasUsableEgressSnapshot(takeSnapshot) {
+			return ni, false
+		}
+		return ni, true
+	}
+
+	ni, online := probeOnce()
+	if online {
+		return ni, true
+	}
+	deadline := time.Now().Add(healOfflineWaitMax)
+	poll := healOfflinePollInterval
+	if poll <= 0 {
+		poll = 50 * time.Millisecond
+	}
+	for time.Now().Before(deadline) {
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ni, false
+		case <-timer.C:
+		}
+		e.mu.Lock()
+		alive := generation == e.lifecycleGeneration && e.currentSessionLocked(session)
+		e.mu.Unlock()
+		if !alive {
+			return ni, false
+		}
+		ni, online = probeOnce()
+		if online {
+			return ni, true
+		}
+	}
+	return ni, false
 }
 
 func (e *Engine) requiredComponentsUpLocked() bool {

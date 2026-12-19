@@ -11,10 +11,36 @@ import (
 	"time"
 )
 
+// classicalDirectCurves keeps direct DPI-classification ClientHellos in one TCP
+// segment. Post-quantum X25519MLKEM768 ClientHellos (~1.5 KB) naturally span
+// two TCP segments and can trip stateless middleboxes into failing open,
+// hiding DPI that still blocks classical TLS 1.2/1.3 handshakes.
+var classicalDirectCurves = []tls.CurveID{tls.X25519, tls.CurveP256}
+
 // ProbeDirectTLS measures a certificate-verified TLS handshake on the physical
 // interface, outside the gateway. It is how the engine tells "this network
 // filters this destination" apart from "our path is broken".
 func ProbeDirectTLS(ctx context.Context, egress string, resolve func(context.Context, string) (netip.Addr, error), host string) FailSignal {
+	return probeDirectTLSVersion(ctx, egress, resolve, host, 0)
+}
+
+// ProbeDirectTLS12 measures a certificate-verified TLS 1.2 handshake on the
+// physical interface so DPI that blocks classical TLS 1.2 (or plaintext server
+// certificates) is detected during classification even if TLS 1.3 passes.
+func ProbeDirectTLS12(ctx context.Context, egress string, resolve func(context.Context, string) (netip.Addr, error), host string) FailSignal {
+	return probeDirectTLSVersion(ctx, egress, resolve, host, tls.VersionTLS12)
+}
+
+func directTLSConfig(host string, maxVersion uint16) *tls.Config {
+	return &tls.Config{
+		ServerName:       host,
+		MinVersion:       tls.VersionTLS12,
+		MaxVersion:       maxVersion,
+		CurvePreferences: classicalDirectCurves,
+	}
+}
+
+func probeDirectTLSVersion(ctx context.Context, egress string, resolve func(context.Context, string) (netip.Addr, error), host string, maxVersion uint16) FailSignal {
 	sig := FailSignal{Target: host, ProviderID: "direct", At: time.Now().UTC()}
 	if resolve == nil {
 		sig.Class, sig.Detail = FailConfig, "resolver unavailable"
@@ -31,7 +57,7 @@ func ProbeDirectTLS(ctx context.Context, egress string, resolve func(context.Con
 		return sig
 	}
 	defer raw.Close()
-	if err := tlsHandshake(ctx, raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+	if err := tlsHandshake(ctx, raw, directTLSConfig(host, maxVersion)); err != nil {
 		sig.Class, sig.Detail = classifyDialErr(err), "tls"
 		return sig
 	}

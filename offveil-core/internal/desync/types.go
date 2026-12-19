@@ -109,5 +109,7 @@ type Session interface {
 	ProbeTLS(host string) FailSignal
 	// ProbeTLS12 dials host:443 via SOCKS pinned to TLS 1.2.
 	ProbeTLS12(host string) FailSignal
+	// ProbeTLSHRR dials host:443 via SOCKS and exercises a TLS 1.3 HRR retry ClientHello.
+	ProbeTLSHRR(host string) FailSignal
 	Close() error
 }

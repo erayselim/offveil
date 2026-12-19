@@ -187,10 +187,8 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 	desCfg := desync.DefaultConfig()
 	desCfg.Context, desCfg.ProbeHost, desCfg.Resolve = e.sessionContextLocked(), "", resolve
 	strategy := desync.NativeSafeStrategy()
-	if e.strategyStore != nil {
-		if cached, found := e.strategyStore.Lookup(e.strategyScopeLocked()); found && desync.UsableOnOS(cached) {
-			strategy = cached
-		}
+	if cached, found := e.lookupCachedStrategyLocked(); found {
+		strategy = cached
 	}
 	desCfg.Strategy = desync.PassThroughFirst(strategy)
 	if e.job != nil {

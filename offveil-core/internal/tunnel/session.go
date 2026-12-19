@@ -289,7 +289,13 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 	}
 
 	windowsTUN := cfg.EnableTUN && runtime.GOOS == "windows"
-	s.child, s.startupAttempts, err = startWithTUNRetryHook(startup, windowsTUN, closeOrphanTUN, func(readiness context.Context) (*proc.Child, error) {
+	socksWait := 8 * time.Second
+	clashWait := 8 * time.Second
+	if cfg.EnableTUN {
+		socksWait = tunSocksReadyTimeout
+		clashWait = tunClashReadyTimeout
+	}
+	s.child, s.startupAttempts, err = startWithTUNRetryHook(startup, cfg.EnableTUN, closeOrphanTUN, func(readiness context.Context) (*proc.Child, error) {
 		// The process belongs to the protection session, not the readiness deadline.
 		cmd := exec.CommandContext(ctx, bin, "run", "-c", cfgPath)
 		cmd.Env = withDefaultEnv(os.Environ(), "GOMEMLIMIT", "192MiB")
@@ -311,7 +317,7 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 			}
 		}
 		child := proc.WatchChild(cmd)
-		if err := proc.WaitTCPContext(readiness, s.socks, 8*time.Second, child); err != nil {
+		if err := proc.WaitTCPContext(readiness, s.socks, socksWait, child); err != nil {
 			s.exitOrigin = "cleanup"
 			if !child.Running() {
 				s.exitOrigin = "natural"
@@ -320,7 +326,7 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 			return child, fmt.Errorf("socks not ready: %w; stderr: %s", err, stderr.String())
 		}
 		if clashAddr := cfg.clash.address(); clashAddr != "" {
-			if err := proc.WaitTCPContext(readiness, clashAddr, 8*time.Second, child); err != nil {
+			if err := proc.WaitTCPContext(readiness, clashAddr, clashWait, child); err != nil {
 				s.exitOrigin = "cleanup"
 				if !child.Running() {
 					s.exitOrigin = "natural"

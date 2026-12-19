@@ -119,46 +119,48 @@ type Engine struct {
 	expandSeen map[string]struct{}
 
 	// Network change + power-resume self-heal.
-	reliabilityCancel  context.CancelFunc
-	healMu             sync.Mutex
-	lastHealAt         time.Time
-	healCount          int
-	healReason         string
-	healAt             string
-	healWatching       bool
-	dnsConfig          *offdns.Config
-	desyncConfig       *desync.Config
-	tunnelConfig       *tunnel.Config
-	recovery           map[string]*componentRecovery
-	nowFn              func() time.Time
-	lastPathCheck      time.Time
-	failureKey         string
-	networkCheck       *NetworkHealth
-	networkFailures    int
-	lastTransportRetry time.Time
-	networkFingerprint string // physical identity captured before installing TUN routes
-	healing            bool
+	reliabilityCancel   context.CancelFunc
+	healMu              sync.Mutex
+	lastHealAt          time.Time
+	healCount           int
+	healReason          string
+	healAt              string
+	healWatching        bool
+	dnsConfig           *offdns.Config
+	desyncConfig        *desync.Config
+	tunnelConfig        *tunnel.Config
+	recovery            map[string]*componentRecovery
+	nowFn               func() time.Time
+	lastPathCheck       time.Time
+	failureKey          string
+	networkCheck        *NetworkHealth
+	networkFailures     int
+	lastTransportRetry  time.Time
+	networkFingerprint  string // physical identity captured before installing TUN routes
+	healing             bool
+	healDeferredOffline bool
 
 	// Layered protection (1.1): DNS always, TCP desync when the network
 	// filters, a tunnel only for groups that desync cannot open.
-	layer           string
-	layerReason     string
-	layerRetries    int
-	lastLayerTry    time.Time
-	layerCleanup    bool
-	desyncFallback  bool
-	lastDesyncRetry time.Time
-	classification  *Classification
-	lastClassify    time.Time
-	reclassify      bool
-	groups          []*groupState
-	groupWork       bool
-	monitorRound    int
-	directProbe     DirectProbe
-	quicProbe       DirectProbe
-	tunnelTrials    []tunnel.EndpointTrial
-	attachTook      string
-	lastRebuildFail time.Time
+	layer            string
+	layerReason      string
+	layerRetries     int
+	lastLayerTry     time.Time
+	layerCleanup     bool
+	desyncFallback   bool
+	lastDesyncRetry  time.Time
+	classification   *Classification
+	lastClassify     time.Time
+	reclassify       bool
+	groups           []*groupState
+	groupWork        bool
+	monitorRound     int
+	directProbe      DirectProbe
+	directTLS12Probe DirectProbe
+	quicProbe        DirectProbe
+	tunnelTrials     []tunnel.EndpointTrial
+	attachTook       string
+	lastRebuildFail  time.Time
 
 	dnsIPv4Only         bool
 	dnsQUICDropAll      bool
@@ -225,7 +227,6 @@ func New(reg *cleanup.Registry) *Engine {
 		startDNS:     offdns.Start,
 		startDesync:  desync.Start,
 		startTunnel:  tunnel.Start,
-		classify:     classifyNetwork,
 		forceLayer:   forcedTCPLayer,
 		closeOrphan:  capture.CloseOrphanAdapter,
 		takeSnapshot: capture.TakeSnapshot,

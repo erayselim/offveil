@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/neterr"
+	"github.com/erayselim/offveil/offveil-core/internal/tlshrr"
 	"golang.org/x/net/proxy"
 )
 
@@ -38,11 +39,42 @@ func (s *session) ProbeTLS12(host string) FailSignal {
 	return sig
 }
 
+// ProbeTLSHRR connects to host:443 through the tunnel SOCKS and exercises a
+// TLS 1.3 HelloRetryRequest retry ClientHello (X25519 -> X25519MLKEM768) so
+// DPI that resets or drops the second ClientHello is detected.
+func (s *session) ProbeTLSHRR(host string) FailSignal {
+	parent := s.cfg.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	sig := s.probeTLSHRRContext(parent, host)
+	s.recordProbe(sig)
+	return sig
+}
+
 func (s *session) probeTLSContext(parent context.Context, host string) FailSignal {
 	return s.probeTLSVersionContext(parent, host, 0)
 }
 
 func (s *session) probeTLSVersionContext(parent context.Context, host string, maxVersion uint16) FailSignal {
+	return s.probeSOCKSContext(parent, host, func(ctx context.Context, raw net.Conn) error {
+		return tlsHandshake(ctx, raw, &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: false,
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         maxVersion,
+		})
+	})
+}
+
+func (s *session) probeTLSHRRContext(parent context.Context, host string) FailSignal {
+	return s.probeSOCKSContext(parent, host, func(ctx context.Context, raw net.Conn) error {
+		_, err := tlshrr.Probe(ctx, raw, host)
+		return err
+	})
+}
+
+func (s *session) probeSOCKSContext(parent context.Context, host string, handshake func(context.Context, net.Conn) error) FailSignal {
 	at := time.Now().UTC()
 	sig := FailSignal{
 		Target:     host,
@@ -82,7 +114,7 @@ func (s *session) probeTLSVersionContext(parent context.Context, host string, ma
 		}
 		dialHost = addr.String()
 	}
-	err := tlsViaSOCKS(ctx, s.socks, dialHost, host, maxVersion)
+	err := dialViaSOCKS(ctx, s.socks, dialHost, handshake)
 	if err == nil {
 		sig.Class = FailOK
 		return sig
@@ -92,7 +124,7 @@ func (s *session) probeTLSVersionContext(parent context.Context, host string, ma
 	return sig
 }
 
-func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, maxVersion uint16) error {
+func dialViaSOCKS(ctx context.Context, socksAddr, dialHost string, handshake func(context.Context, net.Conn) error) error {
 	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		return fmt.Errorf("socks dialer: %w", err)
@@ -112,12 +144,7 @@ func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, ma
 	}
 	defer raw.Close()
 
-	return tlsHandshake(ctx, raw, &tls.Config{
-		ServerName:         serverName,
-		InsecureSkipVerify: false,
-		MinVersion:         tls.VersionTLS12,
-		MaxVersion:         maxVersion,
-	})
+	return handshake(ctx, raw)
 }
 
 func tlsHandshake(ctx context.Context, raw net.Conn, cfg *tls.Config) error {

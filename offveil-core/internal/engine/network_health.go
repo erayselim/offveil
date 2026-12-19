@@ -267,15 +267,17 @@ func (e *Engine) checkDNSLayerLocked(generation uint64, now time.Time) {
 		e.mu.Unlock()
 		return
 	}
-	ctx, probe, quicProbe, controls, groups := e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked()
+	ctx, probe, tls12Probe, quicProbe, controls, groups := e.sessionContextLocked(), e.directProbe, e.directTLS12Probe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked()
 	classify := e.classify
-	if classify == nil {
-		classify = classifyNetwork
-	}
 	e.mu.Unlock()
 	var result *Classification
 	if due && probe != nil {
-		value := classify(ctx, probe, quicProbe, controls, groups)
+		var value Classification
+		if classify != nil {
+			value = classify(ctx, probe, quicProbe, controls, groups)
+		} else {
+			value = classifyNetworkFull(ctx, probe, tls12Probe, quicProbe, controls, groups)
+		}
 		result = &value
 	}
 	e.mu.Lock()
@@ -368,7 +370,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 		if !ok {
 			continue
 		}
-		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), stamp
+		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass), stamp
 		if res.Class == tunnel.FailOK {
 			if g.Failures > 0 || g.Unreachable {
 				e.recordFailureLocked(diag.Failure{Component: "network", Event: "group_recovered", Target: g.ID})
@@ -434,7 +436,7 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class)
+	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
 	if err == nil && res.Class == tunnel.FailOK {
 		g.Path, g.OK, g.Failures, g.Unreachable = tunnel.PathDesync, true, 0, false
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_desync_restored", Target: id})

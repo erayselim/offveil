@@ -568,3 +568,51 @@ func TestCrossGroupConflictPreservesHealthyDesyncAndEscalatesOnlyFailingGroup(t 
 		t.Fatalf("beta must stay healthy on desync: %+v", e.groupLocked("beta"))
 	}
 }
+
+func TestHRRFailureTriggersRecoveryAndEscalation(t *testing.T) {
+	e, gateway := networkTestEngine(t)
+	gateway.WithProbeTLSHRR(func(host, path string) tunnel.FailClass {
+		if host == "chat.test" && path == tunnel.PathDesync {
+			return tunnel.FailReset
+		}
+		return tunnel.FailOK
+	})
+	var sawRequiredHRR []string
+	e.scanDesync = func(_ context.Context, cfg desync.ScanConfig) desync.ScanResult {
+		sawRequiredHRR = append([]string(nil), cfg.RequiredHRR...)
+		return desync.ScanResult{Reason: "exhausted"}
+	}
+	e.prepareTunnel = func(context.Context, tunnel.Config, string) (tunnel.ProviderID, *tunnel.WARPProfile, []tunnel.EndpointTrial, error) {
+		return tunnel.ProviderWARP, &tunnel.WARPProfile{EndpointIPv4: "162.159.192.1:2408"}, nil, nil
+	}
+	nextGW := newGatewayFixture(true)
+	nextGW.WithProbeTLSHRR(func(host, path string) tunnel.FailClass {
+		if host == "chat.test" && path == tunnel.PathDesync {
+			return tunnel.FailReset
+		}
+		return tunnel.FailOK
+	})
+	e.startTunnel = func(cfg tunnel.Config) (tunnel.Session, error) {
+		for id, path := range cfg.GroupPaths {
+			_ = nextGW.SetGroupPath(context.Background(), id, path)
+		}
+		return nextGW, nil
+	}
+
+	now := time.Now()
+	round(e, now)
+	if g := e.groupLocked("chat"); g.OK || g.HRRClass != string(tunnel.FailReset) || g.FailedMode != "hrr" {
+		t.Fatalf("expected HRR failure recorded on round 1: %+v", g)
+	}
+	// Round 2 triggers strategy scan with RequiredHRR=["chat.test"].
+	round(e, now.Add(networkCheckInterval))
+	if len(sawRequiredHRR) != 1 || sawRequiredHRR[0] != "chat.test" {
+		t.Fatalf("expected RequiredHRR=[chat.test], got %v", sawRequiredHRR)
+	}
+	// Round 3 escalates chat to tunnel where HRR passes.
+	round(e, now.Add(2*networkCheckInterval))
+	g := e.groupLocked("chat")
+	if !g.OK || g.Path != tunnel.PathTunnel || g.HRRClass != string(tunnel.FailOK) {
+		t.Fatalf("expected chat healthy on tunnel after HRR escalation: %+v", g)
+	}
+}

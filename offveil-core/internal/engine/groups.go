@@ -30,6 +30,7 @@ type groupState struct {
 	FailedHost      string
 	FailedMode      string
 	TLS12Class      string
+	HRRClass        string
 	OK              bool
 	Checked         bool
 	Failures        int
@@ -52,6 +53,7 @@ type GroupHealth struct {
 	Class       string `json:"class,omitempty"`
 	FailedHost  string `json:"failed_host,omitempty"`
 	TLS12Class  string `json:"tls12_class,omitempty"`
+	HRRClass    string `json:"hrr_class,omitempty"`
 	CheckedAt   string `json:"checked_at,omitempty"`
 }
 
@@ -59,6 +61,7 @@ type groupProbeTarget struct {
 	id         string
 	hosts      []string
 	tls12Hosts []string
+	hrrHosts   []string
 }
 
 type groupProbeResult struct {
@@ -66,6 +69,7 @@ type groupProbeResult struct {
 	FailedHost string
 	FailedMode string
 	TLS12Class tunnel.FailClass
+	HRRClass   tunnel.FailClass
 }
 
 func (e *Engine) initGroupsLocked(doc ruleset.Document) {
@@ -140,6 +144,7 @@ func (e *Engine) groupHealthLocked() []GroupHealth {
 			Class:       g.Class,
 			FailedHost:  g.FailedHost,
 			TLS12Class:  g.TLS12Class,
+			HRRClass:    g.HRRClass,
 			CheckedAt:   g.CheckedAt,
 		})
 	}
@@ -147,27 +152,36 @@ func (e *Engine) groupHealthLocked() []GroupHealth {
 }
 
 func probeTarget(g *groupState) groupProbeTarget {
+	var hrr []string
+	if g.Kind == ruleset.CanaryPersistent && len(g.Hosts) > 0 {
+		hrr = []string{g.Hosts[0]}
+	}
 	return groupProbeTarget{
 		id:         g.ID,
 		hosts:      append([]string(nil), g.Hosts...),
 		tls12Hosts: append([]string(nil), g.TLS12Hosts...),
+		hrrHosts:   hrr,
 	}
 }
 
-// probeGroup measures all hosts of a group (default TLS plus any configured
-// TLS 1.2 hosts) with bounded concurrency.
+// probeGroup measures all hosts of a group (default TLS, any configured TLS 1.2
+// hosts, and TLS 1.3 HRR for persistent groups) with bounded concurrency.
 func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResult {
 	type check struct {
 		host  string
 		tls12 bool
+		hrr   bool
 		sig   tunnel.FailSignal
 	}
-	checks := make([]check, 0, len(target.hosts)+len(target.tls12Hosts))
+	checks := make([]check, 0, len(target.hosts)+len(target.tls12Hosts)+len(target.hrrHosts))
 	for _, host := range target.hosts {
 		checks = append(checks, check{host: host})
 	}
 	for _, host := range target.tls12Hosts {
 		checks = append(checks, check{host: host, tls12: true})
+	}
+	for _, host := range target.hrrHosts {
+		checks = append(checks, check{host: host, hrr: true})
 	}
 	if len(checks) == 0 {
 		return groupProbeResult{Class: tunnel.FailOK}
@@ -178,9 +192,12 @@ func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResul
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			if checks[i].tls12 {
+			switch {
+			case checks[i].tls12:
 				checks[i].sig = session.ProbeTLS12(checks[i].host)
-			} else {
+			case checks[i].hrr:
+				checks[i].sig = session.ProbeTLSHRR(checks[i].host)
+			default:
 				checks[i].sig = session.ProbeTLS(checks[i].host)
 			}
 		})
@@ -190,16 +207,25 @@ func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResul
 	if len(target.tls12Hosts) > 0 {
 		res.TLS12Class = tunnel.FailOK
 	}
+	if len(target.hrrHosts) > 0 {
+		res.HRRClass = tunnel.FailOK
+	}
 	for _, c := range checks {
 		if c.tls12 && c.sig.Class != tunnel.FailOK && res.TLS12Class == tunnel.FailOK {
 			res.TLS12Class = c.sig.Class
 		}
+		if c.hrr && c.sig.Class != tunnel.FailOK && res.HRRClass == tunnel.FailOK {
+			res.HRRClass = c.sig.Class
+		}
 		if c.sig.Class != tunnel.FailOK && res.Class == tunnel.FailOK {
 			res.Class = c.sig.Class
 			res.FailedHost = c.host
-			if c.tls12 {
+			switch {
+			case c.tls12:
 				res.FailedMode = "tls12"
-			} else {
+			case c.hrr:
+				res.FailedMode = "hrr"
+			default:
 				res.FailedMode = "tls13"
 			}
 		}
@@ -316,7 +342,7 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class = tunnel.PathTunnel, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class)
+	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = tunnel.PathTunnel, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
 	g.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()

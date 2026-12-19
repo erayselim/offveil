@@ -16,6 +16,7 @@ type FakeSession struct {
 	mu             sync.Mutex
 	probe          func(host, path string) FailClass
 	probeTLS12     func(host, path string) FailClass
+	probeTLSHRR    func(host, path string) FailClass
 	paths          map[string]string
 	hostGroup      map[string]string
 	moves          []string
@@ -68,6 +69,14 @@ func (f *FakeSession) WithProbeTLS12(fn func(host, path string) FailClass) *Fake
 	return f
 }
 
+// WithProbeTLSHRR overrides ProbeTLSHRR independently from ProbeTLS.
+func (f *FakeSession) WithProbeTLSHRR(fn func(host, path string) FailClass) *FakeSession {
+	f.mu.Lock()
+	f.probeTLSHRR = fn
+	f.mu.Unlock()
+	return f
+}
+
 func (f *FakeSession) Info() Info {
 	info := f.info
 	info.Up = info.Up && !f.closed.Load()
@@ -93,6 +102,21 @@ func (f *FakeSession) ProbeTLS(host string) FailSignal {
 func (f *FakeSession) ProbeTLS12(host string) FailSignal {
 	f.mu.Lock()
 	probe := f.probeTLS12
+	if probe == nil {
+		probe = f.probe
+	}
+	path := f.paths[f.hostGroup[host]]
+	f.mu.Unlock()
+	class := FailOK
+	if probe != nil {
+		class = probe(host, path)
+	}
+	return FailSignal{Target: host, Class: class, ProviderID: string(f.info.ProviderID)}
+}
+
+func (f *FakeSession) ProbeTLSHRR(host string) FailSignal {
+	f.mu.Lock()
+	probe := f.probeTLSHRR
 	if probe == nil {
 		probe = f.probe
 	}

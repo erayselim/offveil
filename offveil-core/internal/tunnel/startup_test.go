@@ -92,3 +92,53 @@ func TestWithDefaultEnvSetsGoMemLimitWithoutOverriding(t *testing.T) {
 		t.Fatalf("existing GOMEMLIMIT was overridden: %v", kept)
 	}
 }
+
+func TestTUNStartupRetriesReadinessTimeoutOnce(t *testing.T) {
+	t.Run("retries_once_and_recovers", func(t *testing.T) {
+		calls, cleanups := 0, 0
+		_, attempts, err := startWithTUNRetryHook(context.Background(), true, func() { cleanups++ }, func(context.Context) (*proc.Child, error) {
+			calls++
+			if calls == 2 {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("socks not ready: %w; stderr: ", context.DeadlineExceeded)
+		})
+		if err != nil || calls != 2 || attempts != 2 || cleanups != 1 {
+			t.Fatalf("calls=%d attempts=%d cleanups=%d err=%v", calls, attempts, cleanups, err)
+		}
+	})
+
+	t.Run("stops_after_second_readiness_timeout", func(t *testing.T) {
+		calls := 0
+		_, attempts, err := startWithTUNRetryHook(context.Background(), true, nil, func(context.Context) (*proc.Child, error) {
+			calls++
+			return nil, fmt.Errorf("socks not ready: %w; stderr: ", context.DeadlineExceeded)
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 2 || attempts != 2 {
+			t.Fatalf("expected 2 attempts on repeated timeout: calls=%d attempts=%d err=%v", calls, attempts, err)
+		}
+	})
+
+	t.Run("no_retry_when_tun_disabled", func(t *testing.T) {
+		calls := 0
+		_, attempts, err := startWithTUNRetryHook(context.Background(), false, nil, func(context.Context) (*proc.Child, error) {
+			calls++
+			return nil, fmt.Errorf("socks not ready: %w; stderr: ", context.DeadlineExceeded)
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 1 || attempts != 1 {
+			t.Fatalf("expected 1 attempt when disabled: calls=%d attempts=%d err=%v", calls, attempts, err)
+		}
+	})
+
+	t.Run("no_retry_when_permission_error_wrapped_with_timeout", func(t *testing.T) {
+		calls := 0
+		_, attempts, err := startWithTUNRetryHook(context.Background(), true, nil, func(context.Context) (*proc.Child, error) {
+			calls++
+			child, _ := failedAdapterChild(t, "Access is denied.")
+			return child, fmt.Errorf("socks not ready: %w", context.DeadlineExceeded)
+		})
+		if err == nil || calls != 1 || attempts != 1 {
+			t.Fatalf("permanent permission error must not retry: calls=%d attempts=%d err=%v", calls, attempts, err)
+		}
+	})
+}

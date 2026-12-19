@@ -2,14 +2,17 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/proc"
 )
 
 const (
-	tunRetryBudget    = 35 * time.Second
-	tunAdapterTimeout = 18 * time.Second
+	tunRetryBudget       = 40 * time.Second
+	tunSocksReadyTimeout = 15 * time.Second
+	tunClashReadyTimeout = 10 * time.Second
+	tunAdapterTimeout    = 18 * time.Second
 )
 
 func isTransientTUNExit(exit *proc.ExitInfo) bool {
@@ -25,8 +28,39 @@ func isTransientTUNExit(exit *proc.ExitInfo) bool {
 	return exit.StderrClass == "tun_setup" && exit.Reason == ""
 }
 
+func isPermanentTUNExit(exit *proc.ExitInfo) bool {
+	if exit == nil {
+		return false
+	}
+	if exit.Reason == "access_denied" {
+		return true
+	}
+	switch exit.StderrClass {
+	case "permission", "config_invalid", "address_in_use":
+		return true
+	}
+	return false
+}
+
+// shouldRetryTUNAttempt retries known transient adapter exits up to 3 attempts
+// and retries a slow cold-start readiness timeout once while the shared
+// startup budget still has time remaining.
+func shouldRetryTUNAttempt(startup context.Context, enabled bool, attempt int, exit *proc.ExitInfo, err error) bool {
+	if !enabled || startup.Err() != nil || isPermanentTUNExit(exit) {
+		return false
+	}
+	if isTransientTUNExit(exit) {
+		return attempt < 3
+	}
+	if attempt < 2 && errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return false
+}
+
 // All attempts share one readiness budget. Only known transient adapter errors
-// are retried; auth, configuration, permission and network errors are not.
+// and a single cold-start readiness timeout are retried; auth, configuration,
+// permission and network errors are not.
 func startWithTUNRetry(ctx context.Context, enabled bool, launch func(context.Context) (*proc.Child, error)) (*proc.Child, int, error) {
 	return startWithTUNRetryHook(ctx, enabled, nil, launch)
 }
@@ -55,8 +89,14 @@ func startWithTUNRetryHook(ctx context.Context, enabled bool, beforeRetry func()
 		if child != nil {
 			child.Close()
 		}
-		transient := isTransientTUNExit(child.Exit())
-		if !enabled || !transient || attempt >= 3 {
+		if startup.Err() != nil {
+			return child, attempt, startup.Err()
+		}
+		var exit *proc.ExitInfo
+		if child != nil {
+			exit = child.Exit()
+		}
+		if !shouldRetryTUNAttempt(startup, enabled, attempt, exit, err) {
 			return child, attempt, err
 		}
 		if beforeRetry != nil {
