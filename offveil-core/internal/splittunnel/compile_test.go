@@ -574,3 +574,122 @@ func TestWriteRuleSetFileAtomic(t *testing.T) {
 		t.Fatalf("unexpected files in dir: %v", entries)
 	}
 }
+
+func TestWindowsPhoenixVersionedDirClimbsToAppRoot(t *testing.T) {
+	res := resolveScopeForPlatform(`C:\Users\alice\AppData\Local\Discord\phoenix-2.0.101321\Discord.exe`, platformWindows)
+	if res.Scope != ScopeDirectory || res.Root != `C:\Users\alice\AppData\Local\Discord` {
+		t.Fatalf("got %+v, want ScopeDirectory root C:\\Users\\alice\\AppData\\Local\\Discord", res)
+	}
+	re := regexp.MustCompile(res.Regex)
+	for _, p := range []string{
+		`C:\Users\alice\AppData\Local\Discord\phoenix-2.0.101321\Discord.exe`,
+		`C:\Users\alice\AppData\Local\Discord\app-1.0.9200\Discord.exe`,
+		`C:\Users\alice\AppData\Local\Discord\Update.exe`,
+	} {
+		if !re.MatchString(p) {
+			t.Fatalf("regex %q should match %q", res.Regex, p)
+		}
+	}
+}
+
+func TestDarwinVersionedBundleClimbsToUnblockedAppRoot(t *testing.T) {
+	res := resolveScopeForPlatform("/Users/alice/Library/Application Support/discord/phoenix-2.0.101321/Discord.app", platformDarwin)
+	if res.Scope != ScopeDirectory || res.Root != "/Users/alice/Library/Application Support/discord" {
+		t.Fatalf("got %+v, want ScopeDirectory /Users/alice/Library/Application Support/discord", res)
+	}
+	re := regexp.MustCompile(res.Regex)
+	for _, p := range []string{
+		"/Users/alice/Library/Application Support/discord/phoenix-2.0.101321/Discord.app/Contents/MacOS/Discord",
+		"/Users/alice/Library/Application Support/discord/app-0.0.425/Discord.app/Contents/Frameworks/Discord Helper.app/Contents/MacOS/Discord Helper",
+	} {
+		if !re.MatchString(p) {
+			t.Fatalf("regex %q should match %q", res.Regex, p)
+		}
+	}
+
+	// If climbing lands in a blocked shared directory (Application Support itself),
+	// keep ScopeBundle instead of broadening to all user apps.
+	blocked := resolveScopeForPlatform("/Users/alice/Library/Application Support/app-1.0/Tool.app", platformDarwin)
+	if blocked.Scope != ScopeBundle || blocked.Root != "/Users/alice/Library/Application Support/app-1.0/Tool.app" {
+		t.Fatalf("expected ScopeBundle when grandparent is blocked, got %+v", blocked)
+	}
+}
+
+func writeTestInfoPlist(t *testing.T, bundleDir, bundleID string) {
+	t.Helper()
+	contents := filepath.Join(bundleDir, "Contents")
+	if err := os.MkdirAll(contents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>` + bundleID + `</string>
+</dict>
+</plist>`
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), []byte(xmlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDarwinSiblingBundleDiscoveryMatchesLauncherStubAndRuntime(t *testing.T) {
+	root := t.TempDir()
+	stubDir := filepath.Join(root, "Applications", "ChatApp.app")
+	writeTestInfoPlist(t, stubDir, "com.example.ChatApp")
+
+	usersRoot := filepath.Join(root, "Users")
+	phoenixBundle := filepath.Join(usersRoot, "alice", "Library", "Application Support", "chatapp", "phoenix-2.0.101321", "ChatApp.app")
+	writeTestInfoPlist(t, phoenixBundle, "com.example.ChatApp")
+
+	otherBundle := filepath.Join(usersRoot, "alice", "Library", "Application Support", "otherapp", "app-1.0.0", "OtherApp.app")
+	writeTestInfoPlist(t, otherBundle, "com.example.OtherApp")
+
+	lookup := darwinBundleLookup{
+		usersRoot:   usersRoot,
+		posixPrefix: "/Users",
+		readID: func(bundleRoot string) string {
+			if bundleRoot == "/Applications/ChatApp.app" {
+				return readDarwinBundleID(stubDir)
+			}
+			return readDarwinBundleID(bundleRoot)
+		},
+	}
+
+	cfg := Config{
+		Mode: ModeInclusive,
+		Apps: []AppEntry{{Name: "ChatApp", Path: "/Applications/ChatApp.app"}},
+	}
+
+	raw, err := compileRuleSetWithLookup(cfg, nil, platformDarwin, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := parseRuleSetJSON(t, raw)
+	matchers := compileRuleSetMatchers(t, rs)
+
+	m, err := compileMatcherWithLookup(cfg, nil, platformDarwin, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantMatched := []string{
+		"/Applications/ChatApp.app/Contents/MacOS/ChatApp",
+		"/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app/Contents/MacOS/ChatApp",
+		"/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app/Contents/Frameworks/ChatApp Helper.app/Contents/MacOS/ChatApp Helper",
+		"/Users/alice/Library/Application Support/chatapp/app-0.0.425/ChatApp.app/Contents/MacOS/ChatApp",
+	}
+	for _, p := range wantMatched {
+		if !matchesAny(matchers, p) {
+			t.Fatalf("ruleset must match sibling runtime path %q; patterns=%v", p, rs.Rules[0].ProcessPathRegex)
+		}
+		if m.ShouldBypass(p) {
+			t.Fatalf("inclusive matcher must NOT bypass sibling runtime path %q", p)
+		}
+	}
+
+	wantUnmatched := "/Users/alice/Library/Application Support/otherapp/app-1.0.0/OtherApp.app/Contents/MacOS/OtherApp"
+	if matchesAny(matchers, wantUnmatched) || !m.ShouldBypass(wantUnmatched) {
+		t.Fatalf("unrelated bundle ID must not be matched: %q", wantUnmatched)
+	}
+}

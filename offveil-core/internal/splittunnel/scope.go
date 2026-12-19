@@ -21,9 +21,9 @@ type scopeResult struct {
 	Regex string
 }
 
-// squirrelVersionRe matches Squirrel/Electron versioned app directories such as
-// "app-1.0.9182" or "app-2.3.4-beta.1".
-var squirrelVersionRe = regexp.MustCompile(`(?i)^app-\d+(\.\d+)*([.-][a-z0-9]+)*$`)
+// versionedAppDirRe matches Squirrel/Electron/Phoenix versioned app directories
+// such as "app-1.0.9182", "app-2.3.4-beta.1", or "phoenix-2.0.101321".
+var versionedAppDirRe = regexp.MustCompile(`(?i)^(app|phoenix)-\d+(\.\d+)*([.-][a-z0-9]+)*$`)
 
 func cleanPathForPlatform(raw string, plat targetPlatform) (string, error) {
 	switch plat {
@@ -201,11 +201,11 @@ func resolveWindowsScope(cleanedPath string, includeHostTemp bool) scopeResult {
 	}
 	dirSegs := segs[:len(segs)-1]
 
-	// Climb above Squirrel/Electron versioned subdirectories (app-X.Y.Z) so
-	// helpers and auto-updated versions stay covered, unless climbing lands in
-	// a shared OS/user root.
+	// Climb above Squirrel/Electron/Phoenix versioned subdirectories
+	// (app-X.Y.Z, phoenix-X.Y.Z) so helpers and auto-updated versions stay
+	// covered, unless climbing lands in a shared OS/user root.
 	for i := len(dirSegs) - 1; i > 0; i-- {
-		if squirrelVersionRe.MatchString(dirSegs[i]) {
+		if versionedAppDirRe.MatchString(dirSegs[i]) {
 			candidate := dirSegs[:i]
 			if !isWindowsBlockedDir(rootPrefix, candidate, includeHostTemp) {
 				root := joinWindowsPath(rootPrefix, candidate)
@@ -353,6 +353,17 @@ func findDarwinAppBundle(cleanedPath string) (string, bool) {
 
 func resolveDarwinScope(cleanedPath string) scopeResult {
 	if bundleRoot, ok := findDarwinAppBundle(cleanedPath); ok {
+		parent := path.Dir(bundleRoot)
+		if versionedAppDirRe.MatchString(path.Base(parent)) {
+			grandparent := path.Dir(parent)
+			if !isDarwinBlockedDir(grandparent) {
+				return scopeResult{
+					Scope: ScopeDirectory,
+					Root:  grandparent,
+					Regex: "^" + regexp.QuoteMeta(grandparent) + "/",
+				}
+			}
+		}
 		return scopeResult{
 			Scope: ScopeBundle,
 			Root:  bundleRoot,

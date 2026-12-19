@@ -334,3 +334,76 @@ func TestCompileMatcherShouldBypass(t *testing.T) {
 		t.Fatal("all mode must never bypass")
 	}
 }
+
+func TestTrackerDarwinAdoptsSiblingBundleByBundleID(t *testing.T) {
+	plat := platformDarwin
+	bundleIDs := map[string]string{
+		"/Applications/ChatApp.app": "com.example.ChatApp",
+		"/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app": "com.example.ChatApp",
+		"/Users/alice/Library/Application Support/other/app-1.0/Other.app":                "com.example.Other",
+	}
+	lookup := darwinBundleLookup{
+		readID: func(bundleRoot string) string {
+			return bundleIDs[bundleRoot]
+		},
+	}
+
+	cfg := Config{
+		Mode: ModeInclusive,
+		Apps: []AppEntry{{Name: "ChatApp", Path: "/Applications/ChatApp.app"}},
+	}
+
+	// Simulate LaunchServices launching the real runtime bundle under launchd (PPID=1)
+	// after the /Applications/ChatApp.app launcher stub has already exited.
+	procs := []ProcessInfo{
+		{PID: 500, PPID: 1, Path: "/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app/Contents/MacOS/ChatApp"},
+		{PID: 501, PPID: 500, Path: "/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app/Contents/Frameworks/ChatApp Helper.app/Contents/MacOS/ChatApp Helper"},
+		{PID: 600, PPID: 1, Path: "/Users/alice/Library/Application Support/other/app-1.0/Other.app/Contents/MacOS/Other"},
+	}
+
+	tracker, err := NewTracker(TrackerOptions{
+		Config:       cfg,
+		platform:     &plat,
+		bundleLookup: &lookup,
+		Scanner: func(context.Context) ([]ProcessInfo, error) {
+			return procs, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dyn, changed, err := tracker.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected tracker to adopt sibling bundle by CFBundleIdentifier")
+	}
+	want := []string{"/Users/alice/Library/Application Support/chatapp/phoenix-2.0.101321/ChatApp.app"}
+	if !reflect.DeepEqual(dyn, want) {
+		t.Fatalf("got dynamic paths %v, want %v", dyn, want)
+	}
+
+	// Compiled ruleset and matcher must expand the adopted .app root so BOTH
+	// the main runtime binary and helper binaries inside the app root match.
+	raw, err := compileRuleSetWithLookup(cfg, dyn, plat, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := parseRuleSetJSON(t, raw)
+	matchers := compileRuleSetMatchers(t, rs)
+	m, err := compileMatcherWithLookup(cfg, dyn, plat, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{procs[0].Path, procs[1].Path} {
+		if !matchesAny(matchers, p) || m.ShouldBypass(p) {
+			t.Fatalf("adopted bundle scope must match %q; rules=%+v", p, rs.Rules)
+		}
+	}
+	if matchesAny(matchers, procs[2].Path) || !m.ShouldBypass(procs[2].Path) {
+		t.Fatalf("unrelated bundle must not be adopted: %q", procs[2].Path)
+	}
+}

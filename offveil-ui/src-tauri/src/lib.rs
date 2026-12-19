@@ -93,7 +93,9 @@ async fn get_status() -> Result<Status, String> {
     })
     .await;
     if let Err(ref error) = result {
-        diagnostics::record_error("status", error);
+        if !error.starts_with("not_connected:") {
+            diagnostics::record_error("status", error);
+        }
     }
     result
 }

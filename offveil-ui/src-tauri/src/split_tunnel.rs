@@ -688,6 +688,51 @@ fn is_macos_system_app(cleaned_path: &str) -> bool {
         || cleaned_path == "/System/Applications/Utilities/ScreenSharing.app"
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(serde::Deserialize)]
+struct JxaApp {
+    // NSRunningApplication.processIdentifier is pid_t (i32) and can be -1
+    // for apps whose process is unmanaged or not yet mapped by LaunchServices.
+    pid: i64,
+    #[serde(default)]
+    name: String,
+    path: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_jxa_running_apps(raw: &[u8], self_pid: u32) -> Vec<SplitTunnelApp> {
+    use std::collections::HashMap;
+    let Ok(entries) = serde_json::from_slice::<Vec<JxaApp>>(raw) else {
+        return Vec::new();
+    };
+    let mut by_key: HashMap<String, SplitTunnelApp> = HashMap::new();
+    for item in entries {
+        if item.pid > 0 && item.pid as u32 == self_pid {
+            continue;
+        }
+        let Ok(cleaned) = clean_posix_path(&item.path) else {
+            continue;
+        };
+        let bundle = find_macos_app_bundle(&cleaned).unwrap_or(cleaned);
+        if is_macos_system_app(&bundle) {
+            continue;
+        }
+        let name = if !item.name.trim().is_empty() {
+            item.name.trim().to_string()
+        } else {
+            read_macos_bundle_name(Path::new(&bundle))
+                .unwrap_or_else(|| default_name_for_path(&bundle, false))
+        };
+        by_key.entry(bundle.clone()).or_insert(SplitTunnelApp {
+            id: String::new(),
+            name,
+            path: bundle,
+            match_scope: None,
+        });
+    }
+    by_key.into_values().collect()
+}
+
 #[cfg(target_os = "macos")]
 fn list_running_apps_macos() -> Result<Vec<SplitTunnelApp>, String> {
     use std::collections::HashMap;
@@ -718,37 +763,8 @@ JSON.stringify(out);
     cmd.args(["-l", "JavaScript", "-e", script]);
     if let Ok(output) = crate::command::run(&mut cmd, Duration::from_secs(3)) {
         if output.status.success() {
-            #[derive(serde::Deserialize)]
-            struct JxaApp {
-                pid: u32,
-                name: String,
-                path: String,
-            }
-            if let Ok(entries) = serde_json::from_slice::<Vec<JxaApp>>(&output.stdout) {
-                for item in entries {
-                    if item.pid == self_pid {
-                        continue;
-                    }
-                    let Ok(cleaned) = clean_posix_path(&item.path) else {
-                        continue;
-                    };
-                    let bundle = find_macos_app_bundle(&cleaned).unwrap_or(cleaned);
-                    if is_macos_system_app(&bundle) {
-                        continue;
-                    }
-                    let name = if !item.name.trim().is_empty() {
-                        item.name.trim().to_string()
-                    } else {
-                        read_macos_bundle_name(Path::new(&bundle))
-                            .unwrap_or_else(|| default_name_for_path(&bundle, false))
-                    };
-                    by_key.entry(bundle.clone()).or_insert(SplitTunnelApp {
-                        id: String::new(),
-                        name,
-                        path: bundle,
-                        match_scope: None,
-                    });
-                }
+            for entry in parse_jxa_running_apps(&output.stdout, self_pid) {
+                by_key.entry(entry.path.clone()).or_insert(entry);
             }
         }
     }
@@ -1353,9 +1369,19 @@ fn split_windows_args(s: &str) -> Vec<String> {
 }
 
 #[cfg(any(windows, test))]
-fn is_squirrel_app_dir(name: &str) -> bool {
+fn strip_versioned_app_prefix(name: &str) -> Option<&str> {
     let lower = name.to_ascii_lowercase();
-    let Some(ver) = lower.strip_prefix("app-") else {
+    for prefix in ["app-", "phoenix-"] {
+        if lower.starts_with(prefix) {
+            return Some(&name[prefix.len()..]);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn is_squirrel_app_dir(name: &str) -> bool {
+    let Some(ver) = strip_versioned_app_prefix(name) else {
         return false;
     };
     let mut chars = ver.chars();
@@ -1364,7 +1390,7 @@ fn is_squirrel_app_dir(name: &str) -> bool {
 
 #[cfg(any(windows, test))]
 fn parse_squirrel_version_key(name: &str) -> Vec<u64> {
-    let ver = &name[4..];
+    let ver = strip_versioned_app_prefix(name).unwrap_or(name);
     ver.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<u64>().unwrap_or(0))
@@ -1891,5 +1917,42 @@ mod tests {
             "/System/Library/CoreServices/Finder.app"
         ));
         assert!(!is_macos_system_app("/Applications/Firefox.app"));
+    }
+
+    #[test]
+    fn parse_jxa_running_apps_handles_negative_pid() {
+        let json = br#"[
+            {"pid": -1, "name": "ChatApp", "path": "/Applications/ChatApp.app"},
+            {"pid": 4242, "name": "Offveil", "path": "/Applications/Other.app"},
+            {"pid": 777, "name": "Browser", "path": "/Applications/Firefox.app"}
+        ]"#;
+        let apps = parse_jxa_running_apps(json, 4242);
+        let paths: Vec<&str> = apps.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.contains(&"/Applications/ChatApp.app"));
+        assert!(paths.contains(&"/Applications/Firefox.app"));
+        assert!(!paths.contains(&"/Applications/Other.app"));
+    }
+
+    #[test]
+    fn resolve_squirrel_in_dir_supports_phoenix_dir() {
+        let root = temp_dir("phoenix");
+        let old_dir = root.join("app-1.0.9182");
+        let phoenix_dir = root.join("phoenix-2.0.101321");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&phoenix_dir).unwrap();
+        std::fs::write(old_dir.join("Client.exe"), b"").unwrap();
+        std::fs::write(phoenix_dir.join("Client.exe"), b"").unwrap();
+
+        assert!(is_squirrel_app_dir("phoenix-2.0.101321"));
+        assert!(!is_squirrel_app_dir("phoenix-beta"));
+        assert_eq!(
+            parse_squirrel_version_key("phoenix-2.0.101321"),
+            vec![2, 0, 101321]
+        );
+
+        let resolved = resolve_squirrel_in_dir(&root, "Client.exe").unwrap();
+        assert_eq!(PathBuf::from(resolved), phoenix_dir.join("Client.exe"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

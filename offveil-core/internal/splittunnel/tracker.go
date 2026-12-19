@@ -37,6 +37,8 @@ type TrackerOptions struct {
 
 	// platform overrides hostPlatform in cross-platform unit tests.
 	platform *targetPlatform
+	// bundleLookup overrides macOS bundle ID / sibling discovery in tests.
+	bundleLookup *darwinBundleLookup
 }
 
 type trackedPID struct {
@@ -53,6 +55,7 @@ type Tracker struct {
 	scanner      ProcessScanner
 	onChange     func(cfg Config, dynamicPaths []string)
 	plat         targetPlatform
+	bundleLookup darwinBundleLookup
 
 	writeMu sync.Mutex
 
@@ -60,6 +63,8 @@ type Tracker struct {
 	cfg               Config
 	configGen         uint64
 	staticRegexes     []*regexp.Regexp
+	configBundleIDs   map[string]struct{}
+	bundleIDCache     map[string]string
 	trackedPIDs       map[uint32]trackedPID
 	dynamicPaths      []string
 	lastWritten       []string
@@ -76,13 +81,23 @@ func NewTracker(opts TrackerOptions) (*Tracker, error) {
 	if opts.platform != nil {
 		plat = *opts.platform
 	}
+	var lookup darwinBundleLookup
+	if opts.bundleLookup != nil {
+		lookup = *opts.bundleLookup
+	} else if plat == platformDarwin {
+		lookup = defaultDarwinBundleLookup()
+	}
 	norm, err := normalizeForPlatform(opts.Config, plat)
 	if err != nil {
 		return nil, err
 	}
-	staticRes, err := compileStaticRegexes(norm, plat)
+	staticRes, err := compileStaticRegexes(norm, plat, lookup)
 	if err != nil {
 		return nil, err
+	}
+	var bundleIDs map[string]struct{}
+	if plat == platformDarwin {
+		bundleIDs = configuredBundleIDs(norm.Apps, lookup.readID)
 	}
 	poll := opts.PollInterval
 	if poll <= 0 {
@@ -97,15 +112,18 @@ func NewTracker(opts TrackerOptions) (*Tracker, error) {
 		scanner = newPlatformScanner()
 	}
 	return &Tracker{
-		ruleSetPath:   opts.RuleSetPath,
-		pollInterval:  poll,
-		debounce:      debounce,
-		scanner:       scanner,
-		onChange:      opts.OnChange,
-		plat:          plat,
-		cfg:           norm,
-		staticRegexes: staticRes,
-		trackedPIDs:   make(map[uint32]trackedPID),
+		ruleSetPath:     opts.RuleSetPath,
+		pollInterval:    poll,
+		debounce:        debounce,
+		scanner:         scanner,
+		onChange:        opts.OnChange,
+		plat:            plat,
+		bundleLookup:    lookup,
+		cfg:             norm,
+		staticRegexes:   staticRes,
+		configBundleIDs: bundleIDs,
+		bundleIDCache:   make(map[string]string),
+		trackedPIDs:     make(map[uint32]trackedPID),
 	}, nil
 }
 
@@ -163,9 +181,13 @@ func (t *Tracker) UpdateConfig(ctx context.Context, cfg Config) ([]string, error
 	if err != nil {
 		return nil, err
 	}
-	staticRes, err := compileStaticRegexes(norm, t.plat)
+	staticRes, err := compileStaticRegexes(norm, t.plat, t.bundleLookup)
 	if err != nil {
 		return nil, err
+	}
+	var bundleIDs map[string]struct{}
+	if t.plat == platformDarwin {
+		bundleIDs = configuredBundleIDs(norm.Apps, t.bundleLookup.readID)
 	}
 
 	var procs []ProcessInfo
@@ -179,6 +201,8 @@ func (t *Tracker) UpdateConfig(ctx context.Context, cfg Config) ([]string, error
 	t.cfg = norm
 	t.configGen++
 	t.staticRegexes = staticRes
+	t.configBundleIDs = bundleIDs
+	t.bundleIDCache = make(map[string]string)
 	t.trackedPIDs = make(map[uint32]trackedPID)
 	t.lastSnapshot = append([]ProcessInfo(nil), procs...)
 	t.lastSnapshotValid = len(procs) > 0
@@ -368,7 +392,7 @@ func (t *Tracker) lastWrittenCopy() []string {
 func (t *Tracker) writeRuleSet(cfg Config, dynamicPaths []string) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	data, err := compileRuleSetForPlatform(cfg, dynamicPaths, t.plat)
+	data, err := compileRuleSetWithLookup(cfg, dynamicPaths, t.plat, t.bundleLookup)
 	if err != nil {
 		return err
 	}
@@ -412,11 +436,36 @@ func (t *Tracker) evaluateSnapshotLocked(procs []ProcessInfo) []string {
 	nextTracked := make(map[uint32]trackedPID)
 	dynamicByKey := make(map[string]string)
 
-	// Seed BFS with processes matching static app regexes.
+	// Seed BFS with processes matching static app regexes or (on macOS) sibling
+	// .app bundles sharing a configured app's CFBundleIdentifier (handles thin
+	// launcher stubs that spawn versioned runtime bundles via LaunchServices).
+	var adoptedBundleRes []*regexp.Regexp
 	for pid, cp := range byPID {
-		if cp.path != "" && matchesAny(t.staticRegexes, cp.path) {
+		if cp.path == "" {
+			continue
+		}
+		if matchesAny(t.staticRegexes, cp.path) {
 			visited[pid] = true
 			queue = append(queue, pid)
+			continue
+		}
+		if t.plat == platformDarwin && len(t.configBundleIDs) > 0 && !isSystemOrShellProcess(cp.path, t.plat) {
+			if bundleRoot, ok := isDarwinBundleRootMatch(cp.path); ok {
+				if id := t.cachedBundleIDLocked(bundleRoot); id != "" {
+					if _, match := t.configBundleIDs[id]; match {
+						visited[pid] = true
+						queue = append(queue, pid)
+						scope := resolveDarwinScope(bundleRoot)
+						if re, err := regexp.Compile(scope.Regex); err == nil {
+							adoptedBundleRes = append(adoptedBundleRes, re)
+						}
+						bundleKey := canonicalKeyForPlatform(bundleRoot, t.plat)
+						if _, exists := dynamicByKey[bundleKey]; !exists {
+							dynamicByKey[bundleKey] = bundleRoot
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -458,7 +507,7 @@ func (t *Tracker) evaluateSnapshotLocked(procs []ProcessInfo) []string {
 			}
 			visited[childPID] = true
 			queue = append(queue, childPID)
-			if matchesAny(t.staticRegexes, cp.path) {
+			if matchesAny(t.staticRegexes, cp.path) || matchesAny(adoptedBundleRes, cp.path) {
 				continue
 			}
 			nextTracked[childPID] = trackedPID{ppid: cp.ppid, key: cp.key}
@@ -484,26 +533,27 @@ func (t *Tracker) evaluateSnapshotLocked(procs []ProcessInfo) []string {
 	return out
 }
 
-func compileStaticRegexes(cfg Config, plat targetPlatform) ([]*regexp.Regexp, error) {
+func (t *Tracker) cachedBundleIDLocked(bundleRoot string) string {
+	if id, ok := t.bundleIDCache[bundleRoot]; ok {
+		return id
+	}
+	var id string
+	if t.bundleLookup.readID != nil {
+		id = sanitizeBundleID(t.bundleLookup.readID(bundleRoot))
+	}
+	t.bundleIDCache[bundleRoot] = id
+	return id
+}
+
+func compileStaticRegexes(cfg Config, plat targetPlatform, lookup darwinBundleLookup) ([]*regexp.Regexp, error) {
 	if cfg.Mode == ModeAll || len(cfg.Apps) == 0 {
 		return nil, nil
 	}
-	out := make([]*regexp.Regexp, 0, len(cfg.Apps))
-	seen := make(map[string]struct{}, len(cfg.Apps))
-	for _, app := range cfg.Apps {
-		res := resolveScopeForPlatform(app.Path, plat)
-		dedupKey := regexDedupKey(res.Regex, plat)
-		if _, dup := seen[dedupKey]; dup {
-			continue
-		}
-		re, err := regexp.Compile(res.Regex)
-		if err != nil {
-			return nil, err
-		}
-		seen[dedupKey] = struct{}{}
-		out = append(out, re)
+	_, compiled, err := buildCompiledPatterns(cfg, nil, plat, lookup)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return compiled, nil
 }
 
 var windowsSystemShellBlacklist = map[string]struct{}{
