@@ -40,6 +40,10 @@ func (f *FakeSession) ProbeTLS12(host string) FailSignal {
 	return f.ProbeTLS(host)
 }
 
+func (f *FakeSession) ProbeTLSHRR(host string) FailSignal {
+	return f.ProbeTLS(host)
+}
+
 func (f *FakeSession) Close() error {
 	f.closed.Store(true)
 	return nil

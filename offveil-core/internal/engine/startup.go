@@ -55,6 +55,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.classification, e.lastClassify, e.reclassify = nil, time.Time{}, false
 	e.groupWork, e.monitorRound, e.tunnelTrials, e.attachTook = false, 0, nil, ""
 	e.lastRebuildFail = time.Time{}
+	e.healDeferredOffline = false
 	e.targets = networkTargets("none", false)
 	stage := "job"
 	publish := func(next string) {
@@ -198,6 +199,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	}
 	resolve := e.resolveLocked()
 	e.directProbe = newDirectProbe(egress, resolve)
+	e.directTLS12Probe = newDirectTLS12Probe(egress, resolve)
 	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
 	e.classifyNowLocked()
 
@@ -239,11 +241,12 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 // classifyNowLocked measures the physical network. It holds the lifecycle
 // lock for at most classifyBudget; Status readers use the published snapshot.
 func (e *Engine) classifyNowLocked() {
-	classify := e.classify
-	if classify == nil {
-		classify = classifyNetwork
+	var result Classification
+	if e.classify != nil {
+		result = e.classify(e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
+	} else {
+		result = classifyNetworkFull(e.sessionContextLocked(), e.directProbe, e.directTLS12Probe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
 	}
-	result := classify(e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
 	e.applyClassificationLocked(result)
 }
 
@@ -259,10 +262,20 @@ func (e *Engine) applyClassificationLocked(result Classification) {
 	if result.DPI != previous {
 		e.recordFailureLocked(diag.Failure{Component: "network", Event: "classified", Reason: result.DPI})
 	}
+	seenGroup := map[string]bool{}
 	for _, check := range result.Checks {
-		if g := e.groupLocked(check.Group); g != nil && e.layer != layerSelective {
-			g.Checked, g.Class, g.CheckedAt = true, check.Class, result.CheckedAt
-			g.OK = check.Class == string(tunnel.FailOK)
+		g := e.groupLocked(check.Group)
+		if g == nil || e.layer == layerSelective {
+			continue
+		}
+		ok := check.Class == string(tunnel.FailOK)
+		if !seenGroup[g.ID] {
+			seenGroup[g.ID] = true
+			g.Checked, g.Class, g.OK, g.CheckedAt = true, check.Class, ok, result.CheckedAt
+			continue
+		}
+		if !ok && g.OK {
+			g.Class, g.OK = check.Class, false
 		}
 	}
 	if e.layer == layerSelective {

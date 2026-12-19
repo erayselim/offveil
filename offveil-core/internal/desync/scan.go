@@ -37,6 +37,9 @@ type ScanConfig struct {
 	// RequiredTLS12 are canary destinations that must additionally complete a
 	// TLS 1.2 handshake (where server certificates are plaintext on the wire).
 	RequiredTLS12 []string
+	// RequiredHRR are canary destinations that must additionally complete a
+	// TLS 1.3 HelloRetryRequest retry ClientHello.
+	RequiredHRR []string
 	// VerifyHosts are explicit targets or independent connectivity controls.
 	VerifyHosts []string
 	// VerifyQuorum is the required number of successes; zero requires all hosts.
@@ -88,7 +91,7 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 	started := time.Now()
 	out := ScanResult{}
 
-	if cfg.Host == "" && len(cfg.Required) == 0 && len(cfg.RequiredTLS12) == 0 {
+	if cfg.Host == "" && len(cfg.Required) == 0 && len(cfg.RequiredTLS12) == 0 && len(cfg.RequiredHRR) == 0 {
 		if len(cfg.VerifyHosts) == 0 {
 			return ScanResult{Reason: "missing_targets"}
 		}
@@ -145,6 +148,15 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 		}
 	}
 	cfg.RequiredTLS12 = requiredTLS12
+	var requiredHRR []string
+	seenHRR := map[string]bool{}
+	for _, host := range cfg.RequiredHRR {
+		if host != "" && !seenHRR[host] {
+			requiredHRR = append(requiredHRR, host)
+			seenHRR[host] = true
+		}
+	}
+	cfg.RequiredHRR = requiredHRR
 
 	type candidate struct {
 		index    int
@@ -278,18 +290,22 @@ func scanTrial(ctx context.Context, cfg ScanConfig, strat Strategy, port int, ho
 		host     string
 		required bool
 		tls12    bool
+		hrr      bool
 	}
-	tasks := make([]probeTask, 0, len(cfg.Required)+len(cfg.RequiredTLS12)+len(hosts))
+	tasks := make([]probeTask, 0, len(cfg.Required)+len(cfg.RequiredTLS12)+len(cfg.RequiredHRR)+len(hosts))
 	for _, host := range cfg.Required {
 		tasks = append(tasks, probeTask{host: host, required: true})
 	}
 	for _, host := range cfg.RequiredTLS12 {
 		tasks = append(tasks, probeTask{host: host, required: true, tls12: true})
 	}
+	for _, host := range cfg.RequiredHRR {
+		tasks = append(tasks, probeTask{host: host, required: true, hrr: true})
+	}
 	for _, host := range hosts {
 		tasks = append(tasks, probeTask{host: host})
 	}
-	requiredTotal := len(cfg.Required) + len(cfg.RequiredTLS12)
+	requiredTotal := len(cfg.Required) + len(cfg.RequiredTLS12) + len(cfg.RequiredHRR)
 	checks := make([]FailSignal, len(tasks))
 	var probes sync.WaitGroup
 	var timelySuccess, requiredSuccess atomic.Int32
@@ -303,9 +319,12 @@ func scanTrial(ctx context.Context, cfg ScanConfig, strat Strategy, port int, ho
 				checks[i] = FailSignal{Target: task.host, Class: FailTimeout}
 				return
 			}
-			if task.tls12 {
+			switch {
+			case task.tls12:
 				checks[i] = sess.ProbeTLS12(task.host)
-			} else {
+			case task.hrr:
+				checks[i] = sess.ProbeTLSHRR(task.host)
+			default:
 				checks[i] = sess.ProbeTLS(task.host)
 			}
 			if checks[i].Class == FailOK && trialCtx.Err() == nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/neterr"
+	"github.com/erayselim/offveil/offveil-core/internal/tlshrr"
 	"golang.org/x/net/proxy"
 )
 
@@ -26,7 +27,35 @@ func (s *session) ProbeTLS12(host string) FailSignal {
 	return s.probeTLSVersion(host, tls.VersionTLS12)
 }
 
+// ProbeTLSHRR connects to host:443 through the desync SOCKS and exercises a
+// TLS 1.3 HelloRetryRequest retry ClientHello (X25519 -> X25519MLKEM768).
+func (s *session) ProbeTLSHRR(host string) FailSignal {
+	return s.probeSOCKS(host, func(ctx context.Context, raw net.Conn) error {
+		_, err := tlshrr.Probe(ctx, raw, host)
+		return err
+	})
+}
+
 func (s *session) probeTLSVersion(host string, maxVersion uint16) FailSignal {
+	return s.probeSOCKS(host, func(ctx context.Context, raw net.Conn) error {
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = raw.SetDeadline(deadline)
+		}
+		cfg := &tls.Config{
+			ServerName: host,
+			MinVersion: tls.VersionTLS12,
+			MaxVersion: maxVersion,
+		}
+		tc := tls.Client(raw, cfg)
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		_ = tc.Close()
+		return nil
+	})
+}
+
+func (s *session) probeSOCKS(host string, handshake func(context.Context, net.Conn) error) FailSignal {
 	at := time.Now().UTC()
 	sig := FailSignal{
 		Target:     host,
@@ -63,7 +92,7 @@ func (s *session) probeTLSVersion(host string, maxVersion uint16) FailSignal {
 		dialHost = addr.String()
 	}
 
-	err := tlsViaSOCKS(ctx, s.socks, dialHost, host, maxVersion)
+	err := dialViaSOCKS(ctx, s.socks, dialHost, handshake)
 	if err == nil {
 		sig.Class = FailOK
 		s.recordProbe(sig)
@@ -75,8 +104,8 @@ func (s *session) probeTLSVersion(host string, maxVersion uint16) FailSignal {
 	return sig
 }
 
-// tlsViaSOCKS dials dialHost:443 via SOCKS; TLS SNI uses serverName (may differ when dialHost is an IP).
-func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, maxVersion uint16) error {
+// dialViaSOCKS dials dialHost:443 via SOCKS and runs handshake on the raw stream.
+func dialViaSOCKS(ctx context.Context, socksAddr, dialHost string, handshake func(context.Context, net.Conn) error) error {
 	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		return fmt.Errorf("socks dialer: %w", err)
@@ -98,21 +127,7 @@ func tlsViaSOCKS(ctx context.Context, socksAddr, dialHost, serverName string, ma
 	}
 	defer raw.Close()
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
-	}
-
-	cfg := &tls.Config{
-		ServerName: serverName,
-		MinVersion: tls.VersionTLS12,
-		MaxVersion: maxVersion,
-	}
-	tc := tls.Client(raw, cfg)
-	if err := tc.HandshakeContext(ctx); err != nil {
-		return err
-	}
-	_ = tc.Close()
-	return nil
+	return handshake(ctx, raw)
 }
 
 // classifyDialErr maps net/tls errors to FailClass for policy.

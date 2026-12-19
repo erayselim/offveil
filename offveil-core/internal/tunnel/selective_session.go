@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -82,7 +81,7 @@ func startSelective(cfg Config) (Session, error) {
 		ctx = context.Background()
 	}
 	budget := 20 * time.Second
-	if cfg.EnableTUN && runtime.GOOS == "windows" {
+	if cfg.EnableTUN {
 		budget = tunRetryBudget
 	}
 	readiness, cancel := context.WithTimeout(ctx, budget)
@@ -151,6 +150,14 @@ func (s *selectiveSession) ProbeTLS12(host string) FailSignal {
 		ctx = context.Background()
 	}
 	return s.gw.probeTLSVersionContext(ctx, host, tls.VersionTLS12)
+}
+
+func (s *selectiveSession) ProbeTLSHRR(host string) FailSignal {
+	ctx := s.cfg.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.gw.probeTLSHRRContext(ctx, host)
 }
 
 func (s *selectiveSession) TunnelAvailable() bool {

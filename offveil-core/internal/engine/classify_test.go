@@ -102,6 +102,63 @@ func TestClassifyNetworkQUICFilteringDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("canary-quic-blocked-while-control-quic-ok-upgrades-dpi-present", func(t *testing.T) {
+		got := classifyNetwork(
+			context.Background(),
+			probeMap(map[string]tunnel.FailClass{}), // all TLS probes passed (e.g. DPI missed TLS 1.3)
+			probeMap(map[string]tunnel.FailClass{
+				"ctrl-a.test": tunnel.FailOK,
+				"ctrl-b.test": tunnel.FailOK,
+				"canary.test": tunnel.FailTimeout,
+			}),
+			controls,
+			groups,
+		)
+		if got.DPI != DPIPresent || !got.QUICFiltered {
+			t.Fatalf("selective canary QUIC block with healthy controls must upgrade DPIPresent: %+v", got)
+		}
+	})
+
+	t.Run("global-quic-blocked-without-tls-filtering-stays-dpi-none", func(t *testing.T) {
+		got := classifyNetwork(
+			context.Background(),
+			probeMap(map[string]tunnel.FailClass{}), // all TLS probes passed
+			probeMap(map[string]tunnel.FailClass{
+				"ctrl-a.test": tunnel.FailTimeout,
+				"ctrl-b.test": tunnel.FailTimeout,
+				"canary.test": tunnel.FailTimeout,
+			}),
+			controls,
+			groups,
+		)
+		if got.DPI != DPINone || !got.QUICFiltered {
+			t.Fatalf("global UDP/443 block without TLS filtering must remain DPINone: %+v", got)
+		}
+	})
+
+	t.Run("direct-tls12-canary-blocked-upgrades-dpi-present", func(t *testing.T) {
+		groupsWithTLS12 := []ruleset.CanaryGroup{
+			{
+				ID:           "grp",
+				Kind:         ruleset.CanaryPersistent,
+				ProbeHosts:   []string{"canary.test"},
+				TLS12Hosts:   []string{"updates.canary.test"},
+				DomainSuffix: []string{"canary.test"},
+			},
+		}
+		got := classifyNetworkFull(
+			context.Background(),
+			probeMap(map[string]tunnel.FailClass{}), // TLS 1.3 passed
+			probeMap(map[string]tunnel.FailClass{"updates.canary.test": tunnel.FailReset}),
+			nil,
+			controls,
+			groupsWithTLS12,
+		)
+		if got.DPI != DPIPresent {
+			t.Fatalf("direct TLS 1.2 reset on canary must set DPIPresent: %+v", got)
+		}
+	})
+
 	t.Run("all-no-h3-stays-false", func(t *testing.T) {
 		got := classifyNetwork(
 			context.Background(),

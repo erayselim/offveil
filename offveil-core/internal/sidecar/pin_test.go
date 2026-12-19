@@ -51,6 +51,12 @@ func TestDarwinFetchScriptsPinWindowsVersions(t *testing.T) {
 	if !strings.Contains(string(winDPI), `$Version = "0.17.3"`) {
 		t.Fatal("windows byedpi version drifted")
 	}
+	if !strings.Contains(string(winDPI), "7efde1b1296eaaa187b70e951894dde17527489c") {
+		t.Fatal("windows ByeDPI commit pin missing")
+	}
+	if !strings.Contains(string(winDPI), "byedpi-hrr-clienthello.patch") || !strings.Contains(string(winDPI), "byedpi-on-fin-client-close.patch") {
+		t.Fatal("windows ByeDPI patches missing")
+	}
 	if !strings.Contains(string(darDPI), `TAG="v0.17.3"`) {
 		t.Fatal("darwin ByeDPI tag must match Windows 0.17.3")
 	}
@@ -62,6 +68,16 @@ func TestDarwinFetchScriptsPinWindowsVersions(t *testing.T) {
 	}
 	if !strings.Contains(string(darDPI), "7efde1b1296eaaa187b70e951894dde17527489c") {
 		t.Fatal("ByeDPI commit pin missing")
+	}
+	if !strings.Contains(string(darDPI), "byedpi-hrr-clienthello.patch") || !strings.Contains(string(darDPI), "byedpi-on-fin-client-close.patch") {
+		t.Fatal("darwin ByeDPI patches missing")
+	}
+	buildGo, err := os.ReadFile(filepath.Join("..", "..", "tools", "singbox", "build.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(buildGo), "singbox-tlsfragment-hrr.patch") {
+		t.Fatal("sing-box HRR patch missing from build.go")
 	}
 
 	if !strings.Contains(string(sign), "codesign --force -s -") {

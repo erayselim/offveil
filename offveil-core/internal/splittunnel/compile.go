@@ -44,6 +44,14 @@ func WriteRuleSetFile(path string, cfg Config, dynamicPaths []string) error {
 }
 
 func compileRuleSetForPlatform(cfg Config, dynamicPaths []string, plat targetPlatform) ([]byte, error) {
+	var lookup darwinBundleLookup
+	if plat == platformDarwin {
+		lookup = defaultDarwinBundleLookup()
+	}
+	return compileRuleSetWithLookup(cfg, dynamicPaths, plat, lookup)
+}
+
+func compileRuleSetWithLookup(cfg Config, dynamicPaths []string, plat targetPlatform, lookup darwinBundleLookup) ([]byte, error) {
 	norm, err := normalizeForPlatform(cfg, plat)
 	if err != nil {
 		return nil, err
@@ -58,46 +66,9 @@ func compileRuleSetForPlatform(cfg Config, dynamicPaths []string, plat targetPla
 		return marshalRuleSet(rs)
 	}
 
-	patterns := make([]string, 0, len(norm.Apps)+len(dynamicPaths))
-	compiledStatic := make([]*regexp.Regexp, 0, len(norm.Apps))
-	seen := make(map[string]struct{}, len(norm.Apps)+len(dynamicPaths))
-
-	for _, app := range norm.Apps {
-		res := resolveScopeForPlatform(app.Path, plat)
-		dedupKey := regexDedupKey(res.Regex, plat)
-		if _, dup := seen[dedupKey]; dup {
-			continue
-		}
-		re, err := regexp.Compile(res.Regex)
-		if err != nil {
-			return nil, fmt.Errorf("splittunnel compile regex: %w", err)
-		}
-		seen[dedupKey] = struct{}{}
-		patterns = append(patterns, res.Regex)
-		compiledStatic = append(compiledStatic, re)
-	}
-
-	for i, rawDyn := range dynamicPaths {
-		if strings.TrimSpace(rawDyn) == "" {
-			continue
-		}
-		cleaned, err := cleanPathForPlatform(rawDyn, plat)
-		if err != nil {
-			return nil, fmt.Errorf("dynamicPaths[%d]: %w", i, err)
-		}
-		if matchesAny(compiledStatic, cleaned) {
-			continue
-		}
-		pattern := buildExactRegexForPlatform(cleaned, plat)
-		dedupKey := regexDedupKey(pattern, plat)
-		if _, dup := seen[dedupKey]; dup {
-			continue
-		}
-		if _, err := regexp.Compile(pattern); err != nil {
-			return nil, fmt.Errorf("splittunnel compile dynamic regex: %w", err)
-		}
-		seen[dedupKey] = struct{}{}
-		patterns = append(patterns, pattern)
+	patterns, _, err := buildCompiledPatterns(norm, dynamicPaths, plat, lookup)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(patterns) > 0 {
@@ -107,6 +78,67 @@ func compileRuleSetForPlatform(cfg Config, dynamicPaths []string, plat targetPla
 	}
 
 	return marshalRuleSet(rs)
+}
+
+func buildCompiledPatterns(norm Config, dynamicPaths []string, plat targetPlatform, lookup darwinBundleLookup) ([]string, []*regexp.Regexp, error) {
+	patterns := make([]string, 0, len(norm.Apps)+len(dynamicPaths))
+	compiled := make([]*regexp.Regexp, 0, len(norm.Apps)+len(dynamicPaths))
+	seen := make(map[string]struct{}, len(norm.Apps)+len(dynamicPaths))
+
+	addPattern := func(pattern string) error {
+		dedupKey := regexDedupKey(pattern, plat)
+		if _, dup := seen[dedupKey]; dup {
+			return nil
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return err
+		}
+		seen[dedupKey] = struct{}{}
+		patterns = append(patterns, pattern)
+		compiled = append(compiled, re)
+		return nil
+	}
+
+	for _, app := range norm.Apps {
+		res := resolveScopeForPlatform(app.Path, plat)
+		if err := addPattern(res.Regex); err != nil {
+			return nil, nil, fmt.Errorf("splittunnel compile regex: %w", err)
+		}
+	}
+
+	if plat == platformDarwin {
+		for _, sibling := range discoverDarwinSiblingScopes(norm.Apps, lookup) {
+			if err := addPattern(sibling.Regex); err != nil {
+				return nil, nil, fmt.Errorf("splittunnel compile sibling regex: %w", err)
+			}
+		}
+	}
+
+	staticCompiled := compiled
+	for i, rawDyn := range dynamicPaths {
+		if strings.TrimSpace(rawDyn) == "" {
+			continue
+		}
+		cleaned, err := cleanPathForPlatform(rawDyn, plat)
+		if err != nil {
+			return nil, nil, fmt.Errorf("dynamicPaths[%d]: %w", i, err)
+		}
+		if matchesAny(staticCompiled, cleaned) {
+			continue
+		}
+		var pattern string
+		if plat == platformDarwin {
+			pattern = resolveDynamicDarwinScope(cleaned)
+		} else {
+			pattern = buildExactRegexForPlatform(cleaned, plat)
+		}
+		if err := addPattern(pattern); err != nil {
+			return nil, nil, fmt.Errorf("splittunnel compile dynamic regex: %w", err)
+		}
+	}
+
+	return patterns, compiled, nil
 }
 
 func regexDedupKey(pattern string, plat targetPlatform) string {
@@ -148,6 +180,14 @@ func CompileMatcher(cfg Config, dynamicPaths []string) (*Matcher, error) {
 }
 
 func compileMatcherForPlatform(cfg Config, dynamicPaths []string, plat targetPlatform) (*Matcher, error) {
+	var lookup darwinBundleLookup
+	if plat == platformDarwin {
+		lookup = defaultDarwinBundleLookup()
+	}
+	return compileMatcherWithLookup(cfg, dynamicPaths, plat, lookup)
+}
+
+func compileMatcherWithLookup(cfg Config, dynamicPaths []string, plat targetPlatform, lookup darwinBundleLookup) (*Matcher, error) {
 	norm, err := normalizeForPlatform(cfg, plat)
 	if err != nil {
 		return nil, err
@@ -160,45 +200,11 @@ func compileMatcherForPlatform(cfg Config, dynamicPaths []string, plat targetPla
 		return m, nil
 	}
 
-	seen := make(map[string]struct{}, len(norm.Apps)+len(dynamicPaths))
-	for _, app := range norm.Apps {
-		res := resolveScopeForPlatform(app.Path, plat)
-		dedupKey := regexDedupKey(res.Regex, plat)
-		if _, dup := seen[dedupKey]; dup {
-			continue
-		}
-		re, err := regexp.Compile(res.Regex)
-		if err != nil {
-			return nil, fmt.Errorf("splittunnel compile regex: %w", err)
-		}
-		seen[dedupKey] = struct{}{}
-		m.patterns = append(m.patterns, re)
+	_, compiled, err := buildCompiledPatterns(norm, dynamicPaths, plat, lookup)
+	if err != nil {
+		return nil, err
 	}
-
-	for i, rawDyn := range dynamicPaths {
-		if strings.TrimSpace(rawDyn) == "" {
-			continue
-		}
-		cleaned, err := cleanPathForPlatform(rawDyn, plat)
-		if err != nil {
-			return nil, fmt.Errorf("dynamicPaths[%d]: %w", i, err)
-		}
-		if matchesAny(m.patterns, cleaned) {
-			continue
-		}
-		pattern := buildExactRegexForPlatform(cleaned, plat)
-		dedupKey := regexDedupKey(pattern, plat)
-		if _, dup := seen[dedupKey]; dup {
-			continue
-		}
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, fmt.Errorf("splittunnel compile dynamic regex: %w", err)
-		}
-		seen[dedupKey] = struct{}{}
-		m.patterns = append(m.patterns, re)
-	}
-
+	m.patterns = compiled
 	return m, nil
 }
 

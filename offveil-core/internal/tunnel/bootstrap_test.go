@@ -1,10 +1,17 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -105,4 +112,116 @@ func TestBootstrapResolverSharesRequestDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > time.Second {
 		t.Fatalf("bootstrap escaped request cancellation: %v", err)
 	}
+}
+
+func TestDirectTLSConfigUsesClassicalSingleSegmentClientHello(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		DNSNames:              []string{"canary.example.test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+
+	for _, tc := range []struct {
+		name        string
+		maxVersion  uint16
+		wantVersion uint16
+	}{
+		{"default_tls13_classical", 0, tls.VersionTLS13},
+		{"pinned_tls12", tls.VersionTLS12, tls.VersionTLS12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			recCh := make(chan []byte, 1)
+			verCh := make(chan uint16, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				var hdr [5]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(hdr[3:5]))
+				payload := make([]byte, n)
+				if _, err := io.ReadFull(conn, payload); err != nil {
+					return
+				}
+				rec := append(append([]byte(nil), hdr[:]...), payload...)
+				recCh <- rec
+				replay := &prefixConn{Conn: conn, prefix: rec}
+				srv := tls.Server(replay, &tls.Config{
+					Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+					MinVersion:   tls.VersionTLS12,
+				})
+				if err := srv.Handshake(); err == nil {
+					verCh <- srv.ConnectionState().Version
+				}
+			}()
+
+			raw, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+
+			cfg := directTLSConfig("canary.example.test", tc.maxVersion)
+			cfg.RootCAs = pool
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := tlsHandshake(ctx, raw, cfg); err != nil {
+				t.Fatalf("tlsHandshake(%s): %v", tc.name, err)
+			}
+			rec := <-recCh
+			if len(rec) >= 600 {
+				t.Fatalf("direct classification ClientHello too large (%d bytes); post-quantum key share must not be sent", len(rec))
+			}
+			// 0x11 0xec is X25519MLKEM768; ensure direct classification stays classical.
+			if bytes.Contains(rec, []byte{0x11, 0xec}) {
+				t.Fatalf("direct classification ClientHello advertised X25519MLKEM768 (%d bytes)", len(rec))
+			}
+			if got := <-verCh; got != tc.wantVersion {
+				t.Fatalf("negotiated version 0x%04x, want 0x%04x", got, tc.wantVersion)
+			}
+		})
+	}
+}
+
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }

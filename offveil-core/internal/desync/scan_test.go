@@ -17,12 +17,19 @@ type hostTrialSession struct {
 	*desync.FakeSession
 	check      func(string) desync.FailSignal
 	checkTLS12 func(string) desync.FailSignal
+	checkHRR   func(string) desync.FailSignal
 }
 
 func (s *hostTrialSession) ProbeTLS(host string) desync.FailSignal { return s.check(host) }
 func (s *hostTrialSession) ProbeTLS12(host string) desync.FailSignal {
 	if s.checkTLS12 != nil {
 		return s.checkTLS12(host)
+	}
+	return s.check(host)
+}
+func (s *hostTrialSession) ProbeTLSHRR(host string) desync.FailSignal {
+	if s.checkHRR != nil {
+		return s.checkHRR(host)
 	}
 	return s.check(host)
 }
@@ -312,6 +319,9 @@ func (p *probeClassSession) ProbeTLS(host string) desync.FailSignal {
 func (p *probeClassSession) ProbeTLS12(host string) desync.FailSignal {
 	return p.ProbeTLS(host)
 }
+func (p *probeClassSession) ProbeTLSHRR(host string) desync.FailSignal {
+	return p.ProbeTLS(host)
+}
 
 type slowFailSession struct {
 	id string
@@ -327,6 +337,9 @@ func (s *slowFailSession) ProbeTLS(host string) desync.FailSignal {
 	return desync.FailSignal{Target: host, Class: desync.FailTimeout, StrategyID: s.id}
 }
 func (s *slowFailSession) ProbeTLS12(host string) desync.FailSignal {
+	return s.ProbeTLS(host)
+}
+func (s *slowFailSession) ProbeTLSHRR(host string) desync.FailSignal {
 	return s.ProbeTLS(host)
 }
 func (s *slowFailSession) Close() error { return nil }
@@ -470,5 +483,36 @@ func TestPrioritizeCandidatesOrdersTLSRecAndRulesetBeforeFallbacks(t *testing.T)
 		if pos >= 15 {
 			t.Fatalf("ruleset candidate %s at pos %d risks missing the 32s scan budget", s.ID, pos)
 		}
+	}
+}
+
+func TestScanRequiresHRRWhenConfigured(t *testing.T) {
+	res := desync.Scan(context.Background(), desync.ScanConfig{
+		Required:     []string{"chat.test"},
+		RequiredHRR:  []string{"chat.test"},
+		VerifyHosts:  []string{"a.control.test", "b.control.test"},
+		VerifyQuorum: 2,
+		Concurrency:  1,
+		Candidates: []desync.Strategy{
+			{ID: "first-flight-only", Args: []string{"--split", "1"}},
+			{ID: "hrr-ok", Args: []string{"--split", "2", "--tlsrec", "1+s"}},
+		},
+		Start: func(cfg desync.Config) (desync.Session, error) {
+			return &hostTrialSession{
+				FakeSession: desync.NewFakeSession(desync.Info{StrategyID: cfg.Strategy.ID}),
+				check: func(host string) desync.FailSignal {
+					return desync.FailSignal{Target: host, Class: desync.FailOK}
+				},
+				checkHRR: func(host string) desync.FailSignal {
+					if cfg.Strategy.ID == "first-flight-only" {
+						return desync.FailSignal{Target: host, Class: desync.FailReset}
+					}
+					return desync.FailSignal{Target: host, Class: desync.FailOK}
+				},
+			}, nil
+		},
+	})
+	if !res.OK || res.Strategy.ID != "hrr-ok" {
+		t.Fatalf("expected scan to reject first-flight-only and pick hrr-ok, got %+v", res)
 	}
 }

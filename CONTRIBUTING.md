@@ -4,7 +4,7 @@ Supported targets: Windows 10/11 (x64) and macOS 12+ (Apple Silicon). Do not com
 
 ## Setup
 
-Install Go 1.26.11, Node 22, and a stable Rust toolchain, then follow the build steps in [README.md](README.md) (or [offveil-core/README.md](offveil-core/README.md) and [offveil-ui/README.md](offveil-ui/README.md)).
+Install Go 1.26.12, Node 22, and a stable Rust toolchain, then follow the build steps in [README.md](README.md) (or [offveil-core/README.md](offveil-core/README.md) and [offveil-ui/README.md](offveil-ui/README.md)).
 
 Run tests locally before opening a PR:
 

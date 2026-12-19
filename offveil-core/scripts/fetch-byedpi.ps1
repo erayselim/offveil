@@ -1,30 +1,86 @@
-# Fetches official ByeDPI (ciadpi) Windows amd64 build and verifies SHA-256.
-# Source: https://github.com/hufrea/byedpi/releases
+# Builds ByeDPI (ciadpi.exe) for Windows amd64 from the pinned upstream tag
+# (v0.17.3) with offveil's reviewed patches applied.
+# Source: https://github.com/hufrea/byedpi
 $ErrorActionPreference = "Stop"
+
 $Version = "0.17.3"
-$Asset = "byedpi-17.3-x86_64-w64.zip"
-$Expected = "70d2c94147193cb915f9c6eb5144b8d404dacbcfa90bda2383b6b211afafa456"
-$Url = "https://github.com/hufrea/byedpi/releases/download/v$Version/$Asset"
+$Tag = "v$Version"
+$Commit = "7efde1b1296eaaa187b70e951894dde17527489c"
+$Repo = "https://github.com/hufrea/byedpi.git"
+
 $Root = Split-Path $PSScriptRoot -Parent  # offveil-core
 $OutDir = Join-Path $Root "third_party\byedpi"
+$PatchesDir = Join-Path $Root "patches"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$Zip = Join-Path $env:TEMP $Asset
-Write-Host "Downloading $Url"
-Invoke-WebRequest -Uri $Url -OutFile $Zip -UseBasicParsing
-$hash = (Get-FileHash -Algorithm SHA256 $Zip).Hash.ToLowerInvariant()
-if ($hash -ne $Expected) {
-    throw "SHA256 mismatch: got $hash expected $Expected"
+function Resolve-MinGWGCC {
+    $candidates = @(
+        "C:\msys64\mingw64\bin\gcc.exe",
+        "C:\ProgramData\mingw64\mingw64\bin\gcc.exe",
+        "C:\mingw64\bin\gcc.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    $cmd = Get-Command gcc.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "MinGW-w64 gcc.exe not found (install MSYS2 mingw64 or add gcc.exe to PATH)"
 }
 
-$Extract = Join-Path $env:TEMP "byedpi-extract-$Version"
-if (Test-Path $Extract) { Remove-Item -Recurse -Force $Extract }
-Expand-Archive -Path $Zip -DestinationPath $Extract -Force
+$Gcc = Resolve-MinGWGCC
+$GccDir = Split-Path $Gcc -Parent
+$env:PATH = "$GccDir;$env:PATH"
 
-$Src = Get-ChildItem -Recurse $Extract -Filter "ciadpi.exe" | Select-Object -First 1
-if (-not $Src) { throw "ciadpi.exe not found in archive" }
-Copy-Item $Src.FullName (Join-Path $OutDir "ciadpi.exe") -Force
-$Lic = Get-ChildItem -Recurse $Extract -Filter "LICENSE*" | Select-Object -First 1
-if ($Lic) { Copy-Item $Lic.FullName (Join-Path $OutDir "LICENSE") -Force }
+$Tmp = Join-Path $env:TEMP ("offveil-byedpi-win-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
+try {
+    $SrcDir = Join-Path $Tmp "src"
+    Write-Host "Cloning $Repo $Tag"
+    git clone --depth 1 --branch $Tag $Repo $SrcDir
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+
+    Push-Location $SrcDir
+    try {
+        $Got = (git rev-parse HEAD).Trim()
+        if ($Got -ne $Commit) {
+            throw "ByeDPI commit mismatch: got $Got expected $Commit"
+        }
+        $patches = @(
+            "byedpi-on-fin-client-close.patch",
+            "byedpi-hrr-clienthello.patch"
+        )
+        foreach ($patch in $patches) {
+            $patchPath = Join-Path $PatchesDir $patch
+            git apply --check $patchPath
+            if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $patch" }
+            git apply $patchPath
+            if ($LASTEXITCODE -ne 0) { throw "Patch apply failed: $patch" }
+        }
+
+        $sources = @(
+            "packets.c",
+            "main.c",
+            "conev.c",
+            "proxy.c",
+            "desync.c",
+            "mpool.c",
+            "extend.c",
+            "win_service.c"
+        )
+        & $Gcc -D_DEFAULT_SOURCE -I. -std=c99 -O2 -s -static-libgcc -o ciadpi.exe @sources -lws2_32 -lmswsock
+        if ($LASTEXITCODE -ne 0) { throw "gcc build failed" }
+        if (-not (Test-Path ".\ciadpi.exe")) { throw "ciadpi.exe was not produced" }
+
+        Copy-Item ".\ciadpi.exe" (Join-Path $OutDir "ciadpi.exe") -Force
+        if (Test-Path ".\LICENSE") {
+            Copy-Item ".\LICENSE" (Join-Path $OutDir "LICENSE") -Force
+        }
+    } finally {
+        Pop-Location
+    }
+} finally {
+    if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
+}
+
 Write-Host "OK -> $(Join-Path $OutDir 'ciadpi.exe')"
 Write-Host "Place next to offveil-core.exe: Copy-Item third_party\byedpi\ciadpi.exe .\ciadpi.exe"

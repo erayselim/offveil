@@ -1,14 +1,15 @@
 # ByeDPI / ciadpi (desync SOCKS)
 
-Official Windows build from [hufrea/byedpi](https://github.com/hufrea/byedpi)
-(MIT).
+Built from pinned [hufrea/byedpi](https://github.com/hufrea/byedpi) `v0.17.3`
+(`7efde1b1296eaaa187b70e951894dde17527489c`, MIT) with the reviewed patches
+under `patches/`.
 
 | | |
 |--|--|
-| Version | 0.17.3 |
-| Asset | `byedpi-17.3-x86_64-w64.zip` |
-| ZIP SHA256 | `70d2c94147193cb915f9c6eb5144b8d404dacbcfa90bda2383b6b211afafa456` |
-| Binary | `ciadpi.exe` |
+| Version | 0.17.3 (patched) |
+| Commit | `7efde1b1296eaaa187b70e951894dde17527489c` |
+| Windows patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch` |
+| Binary | `ciadpi.exe` (Windows) / `ciadpi` (macOS) |
 
 Core starts it as a Job Object child on `127.0.0.1:18080`.
 
@@ -54,5 +55,8 @@ checked-in patches under `patches/` after verifying the upstream commit:
 `IPV6_BOUND_IF` using `OFFVEIL_BIND_INTERFACE`; `byedpi-darwin-accept.patch` and
 `byedpi-darwin-poll-fd.patch` raise the FD limit and harden accept/poll loops;
 `byedpi-on-fin-client-close.patch` prevents client-side closes from triggering
-`ssl_err`; `byedpi-darwin-timeout.patch` enables `--timeout` via
-`TCP_CONNECTIONTIMEOUT`, `TCP_RXT_CONNDROPTIME` and a first-response timer.
+`ssl_err` or rotating cached groups; `byedpi-hrr-clienthello.patch` desyncs a
+second ClientHello sent after a TLS 1.3 HelloRetryRequest (including after a
+leading ChangeCipherSpec record); `byedpi-darwin-timeout.patch` enables
+`--timeout` via `TCP_CONNECTIONTIMEOUT`, `TCP_RXT_CONNDROPTIME` and a
+first-response timer.

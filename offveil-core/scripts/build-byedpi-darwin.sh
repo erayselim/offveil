@@ -52,6 +52,8 @@ git apply --check "${ROOT}/patches/byedpi-on-fin-client-close.patch"
 git apply "${ROOT}/patches/byedpi-on-fin-client-close.patch"
 git apply --check "${ROOT}/patches/byedpi-darwin-timeout.patch"
 git apply "${ROOT}/patches/byedpi-darwin-timeout.patch"
+git apply --check "${ROOT}/patches/byedpi-hrr-clienthello.patch"
+git apply "${ROOT}/patches/byedpi-hrr-clienthello.patch"
 
 make
 if [[ ! -f ./ciadpi ]]; then

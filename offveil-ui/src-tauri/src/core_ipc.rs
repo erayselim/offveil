@@ -370,12 +370,12 @@ pub fn status() -> Result<Status, String> {
 
 pub fn start() -> Result<Status, String> {
     let params = serde_json::json!({ "mode": "auto" });
-    // Engine start can take several seconds (probe + sidecars).
+    // Engine start can take several seconds (probe + sidecars + cold TUN retry).
     let v = call_with(
         "start",
         Some(params),
         CallOpts {
-            timeout: Duration::from_secs(if cfg!(unix) { 90 } else { 30 }),
+            timeout: Duration::from_secs(if cfg!(unix) { 90 } else { 60 }),
             busy_retries: 20,
         },
     )?;
@@ -400,7 +400,7 @@ pub fn restart() -> Result<Status, String> {
         "restart",
         None,
         CallOpts {
-            timeout: Duration::from_secs(if cfg!(unix) { 120 } else { 45 }),
+            timeout: Duration::from_secs(if cfg!(unix) { 120 } else { 75 }),
             busy_retries: 20,
         },
     )?;

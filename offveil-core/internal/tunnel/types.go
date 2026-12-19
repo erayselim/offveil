@@ -235,5 +235,6 @@ type Session interface {
 	ProviderID() ProviderID
 	ProbeTLS(host string) FailSignal
 	ProbeTLS12(host string) FailSignal
+	ProbeTLSHRR(host string) FailSignal
 	Close() error
 }

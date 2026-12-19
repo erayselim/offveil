@@ -6,7 +6,8 @@ Built from pinned source by `scripts/fetch-sing-box.ps1` (Windows) or
 - Upstream: https://github.com/SagerNet/sing-box
 - Release: v1.13.14
 - Source checksum: `h1:p9/eqwilCgzyR/DpKM8hq7ppvzPIq1QMLgZWT3Cbg10=`
-- Toolchain: Go 1.26.11; locked dependencies and build instructions in
+- Patches: `../../patches/singbox-tlsfragment-hrr.patch` (TLS 1.3 HelloRetryRequest second ClientHello fragmentation)
+- Toolchain: Go 1.26.12; locked dependencies and build instructions in
   `../../tools/singbox/`.
 
 Used as the general network tunnel sidecar (WARP WireGuard or VLESS Reality).
