@@ -26,25 +26,22 @@ index fefa16e..bb19a0f 100644
          return 0;
      }
      struct linger l = { .l_onoff = 1 };
-@@ -383,10 +383,20 @@ static int on_torst(struct poolhd *pool, struct eval *val)
+@@ -383,10 +383,17 @@ static int on_torst(struct poolhd *pool, struct eval *val)
  
  static int on_fin(struct poolhd *pool, struct eval *val)
  {
 +    bool is_client = val->flag != FLAG_CONN;
 +    if (is_client) {
-+        val = val->pair;
-+    }
-+    if (!val || !val->pair) {
 +        return -1;
 +    }
-+    if (is_client && !val->recv_count) {
++    if (!val || !val->pair) {
 +        return -1;
 +    }
      if (!(val->pair->mark && val->round_count <= 1)) {
          return -1;
      }
 -    if (on_trigger(DETECT_TLS_ERR, pool, val) == 0) {
-+    if (on_trigger(DETECT_TLS_ERR, pool, val, !is_client) == 0) {
++    if (on_trigger(DETECT_TLS_ERR, pool, val, true) == 0) {
          return 0;
      }
      return -1;

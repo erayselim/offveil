@@ -4,18 +4,21 @@ offveil (Apache-2.0) redistributes the following sidecar binaries in the
 Windows and Mac installers. They run as separate processes (or a signed DLL loaded
 via the Permitted API). This is aggregation, not a combined work.
 
-The sing-box source archive is included in each shared release. Its upstream
-source is unchanged; `offveil-core/tools/singbox` contains the dependency lock
-and build recipe used for both platforms. Source and dependency checksums are
-verified before building, and a source vulnerability scan must pass.
+The sing-box source archive is included in each shared release and contains the
+exact source compiled into the distributed binaries: upstream v1.13.14 with
+`offveil-core/patches/singbox-tlsfragment-hrr.patch` applied. `offveil-core/tools/singbox`
+contains the dependency lock and build recipe used for both platforms. Upstream
+source and dependency checksums are verified before patching and building, and a
+source vulnerability scan must pass.
 
-Darwin sidecars are **not** in the Windows installer. Same tags, different
-builds: sing-box from the same pinned source and ByeDPI `v0.17.3` with `make`
-(`build-byedpi-darwin.sh`). The Linux `*-aarch64.tar.gz` ByeDPI release is
-not used. The Darwin ByeDPI build applies the Apple-only outbound interface
-binding patch in `offveil-core/patches/byedpi-darwin-bind-interface.patch`.
-Its source and rationale are in `docs/mac-reliability.md`; upstream MIT notices
-are preserved. The Windows binary is unmodified.
+Darwin sidecars are **not** in the Windows installer. Same tags, platform-native
+source builds: sing-box from the same pinned source and ByeDPI `v0.17.3` (commit
+`7efde1b1296eaaa187b70e951894dde17527489c`) built from source on both Windows
+(`fetch-byedpi.ps1`) and macOS (`build-byedpi-darwin.sh`). The Linux
+`*-aarch64.tar.gz` ByeDPI release is not used. Both ByeDPI builds apply
+`byedpi-on-fin-client-close.patch` and `byedpi-hrr-clienthello.patch`; the
+Darwin build additionally applies the Apple-specific patches under
+`offveil-core/patches/`. Upstream MIT notices are preserved.
 
 ## sing-box (GPL-3.0-or-later)
 
@@ -23,10 +26,11 @@ are preserved. The Windows binary is unmodified.
 |---|---|
 | Upstream | https://github.com/SagerNet/sing-box |
 | Tag | `v1.13.14` |
-| Release source asset | `sing-box-1.13.14-source.zip` |
-| Source module checksum | `h1:p9/eqwilCgzyR/DpKM8hq7ppvzPIq1QMLgZWT3Cbg10=` |
+| Release source asset | `sing-box-1.13.14-source.zip` (patched source) |
+| Upstream module checksum | `h1:p9/eqwilCgzyR/DpKM8hq7ppvzPIq1QMLgZWT3Cbg10=` |
+| Patches | `offveil-core/patches/singbox-tlsfragment-hrr.patch` |
 | Binary | `sing-box.exe` / `sing-box` (general network tunnel) |
-| Build | Go 1.26.11; security-updated dependency lock in `offveil-core/tools/singbox` |
+| Build | Go 1.26.12; security-updated dependency lock in `offveil-core/tools/singbox` |
 | License files | `offveil-core/third_party/sing-box/LICENSE`, `COPYING` (GNU GPL-3.0) |
 | Source | https://github.com/SagerNet/sing-box/tree/v1.13.14 |
 
@@ -35,10 +39,9 @@ are preserved. The Windows binary is unmodified.
 | | |
 |---|---|
 | Upstream | https://github.com/hufrea/byedpi |
-| Tag | `v0.17.3` |
-| Asset | `byedpi-17.3-x86_64-w64.zip` |
-| ZIP SHA-256 | `70d2c94147193cb915f9c6eb5144b8d404dacbcfa90bda2383b6b211afafa456` |
-| Binary | `ciadpi.exe` (local SOCKS desync) |
+| Tag | `v0.17.3` (`7efde1b1296eaaa187b70e951894dde17527489c`) |
+| Patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch` (plus Darwin patches on macOS) |
+| Binary | `ciadpi.exe` / `ciadpi` (local SOCKS desync) |
 | License file | `offveil-core/third_party/byedpi/LICENSE` |
 
 ## Wintun (Prebuilt Binaries License, WireGuard LLC)

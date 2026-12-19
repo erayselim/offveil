@@ -1,0 +1,118 @@
+diff --git a/desync.c b/desync.c
+index 7a11108..f6a8d3c 100644
+--- a/desync.c
++++ b/desync.c
+@@ -531,19 +531,23 @@ ssize_t desync(struct poolhd *pool,
+     ssize_t skip = val->pair->round_sent;
+     unsigned int part_skip = val->pair->part_sent;
+     
++    size_t ccs = tls_ccs_len(buffer, *np);
++
+     if (!skip && LOG_ENABLED) {
+-        init_proto_info(buffer, *np, &info);
++        init_proto_info(buffer + ccs, *np - ccs, &info);
+         
+         if (info.host_pos) {
+             LOG(LOG_S, "host: %.*s (%d)\n",
+-                info.host_len, buffer + info.host_pos, info.host_pos);
++                info.host_len, buffer + ccs + info.host_pos, info.host_pos);
+         } else {
+             INIT_HEX_STR(buffer, (*np > 16 ? 16 : *np));
+             LOG(LOG_S, "bytes: %s (%zd)\n", HEX_STR, *np);
+         }
+     }
+     if (!skip) {
+-        tamp(buffer, bfsize, np, &dp, &info);
++        ssize_t tn = *np - ccs;
++        tamp(buffer + ccs, bfsize - ccs, &tn, &dp, &info);
++        *np = tn + ccs;
+     }
+     ssize_t n = *np;
+     
+@@ -560,7 +564,11 @@ ssize_t desync(struct poolhd *pool,
+         }
+         curr_part++;
+         
+-        long pos = gen_offset(part.pos, part.flag, buffer, n, lp, &info);
++        long pos = gen_offset(part.pos, part.flag,
++            buffer + ccs, n - ccs, lp > (long )ccs ? lp - ccs : 0, &info);
++        if (pos >= 0) {
++            pos += ccs;
++        }
+         pos += (long )part.s * (part.r - r);
+         
+         if (((skip && pos < skip) 
+@@ -587,7 +595,8 @@ ssize_t desync(struct poolhd *pool,
+         switch (part.m) {
+             #ifdef FAKE_SUPPORT
+             case DESYNC_FAKE:;
+-                struct packet pkt = get_tcp_fake(buffer, n, &info, &dp);
++                struct packet pkt = get_tcp_fake(
++                    buffer + ccs, n - ccs, &info, &dp);
+                 if (!pkt.data) {
+                     return -1;
+                 }
+diff --git a/extend.c b/extend.c
+index f85e88b..c9043a2 100644
+--- a/extend.c
++++ b/extend.c
+@@ -518,7 +518,20 @@ ssize_t tcp_send_hook(struct poolhd *pool,
+             return -1;
+         }
+         int r = client->round_count;
+-        if (!check_round(client->dp->rounds, r)) {
++        int *nr = client->dp->rounds;
++        bool retry = 0;
++
++        // ClientHello again after HelloRetryRequest
++        if (r > 1 && check_round(nr, 1)) {
++            size_t ccs = tls_ccs_len(buff->data, *n);
++            retry = is_tls_chello(buff->data + ccs, *n - ccs);
++
++            if (retry && !off) {
++                client->round_sent = 0;
++                client->part_sent = 0;
++            }
++        }
++        if (!check_round(nr, r) && !retry) {
+             skip = 1;
+         }
+         else {
+diff --git a/packets.c b/packets.c
+index 6ed6d8e..f01b9e4 100644
+--- a/packets.c
++++ b/packets.c
+@@ -340,6 +340,20 @@ bool is_tls_chello(const char *buffer, size_t bsize)
+ }
+ 
+ 
++size_t tls_ccs_len(const char *buffer, size_t bsize)
++{
++    if (bsize < 6 || ANTOHS(buffer, 0) != 0x1403) {
++        return 0;
++    }
++    size_t n = 5 + ANTOHS(buffer, 3);
++
++    if (n >= bsize || !is_tls_chello(buffer + n, bsize - n)) {
++        return 0;
++    }
++    return n;
++}
++
++
+ int parse_tls(const char *buffer, size_t bsize, char **hs)
+ {
+     if (!is_tls_chello(buffer, bsize)) {
+diff --git a/packets.h b/packets.h
+index 1c27c7f..5d98f53 100644
+--- a/packets.h
++++ b/packets.h
+@@ -23,6 +23,8 @@ int change_tls_sni(const char *host, char *buffer, ssize_t bsize, ssize_t nn);
+ 
+ bool is_tls_chello(const char *buffer, size_t bsize);
+ 
++size_t tls_ccs_len(const char *buffer, size_t bsize);
++
+ int parse_tls(const char *buffer, size_t bsize, char **hs);
+ 
+ bool is_http(const char *buffer, size_t bsize);
