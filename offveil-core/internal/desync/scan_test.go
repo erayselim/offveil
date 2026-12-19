@@ -282,8 +282,8 @@ func TestStrategyStoreRoundTrip(t *testing.T) {
 		t.Fatal("expected empty")
 	}
 	s := desync.Strategy{
-		ID:   "byedpi:disorder-fake",
-		Args: []string{"--no-domain", "--fake", "-1"},
+		ID:   "byedpi:split2-tlsrec",
+		Args: []string{"--no-domain", "--split", "1", "--tlsrec", "1+s"},
 	}
 	if err := store.Put("9121", s, "modern.example.test"); err != nil {
 		t.Fatal(err)
