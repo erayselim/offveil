@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1-beta.2",
+  "version": "1.1.1-beta.3",
   "notes": {
-    "tr": "Beta: Tekil uygulama örneği, temiz servis kapanışı ve yerel veri güvenliği sertleştirildi. DNS, uykudan uyanma toparlanması ve arayüz kararlılığı düzeltildi.",
-    "en": "Beta: Enforced single app instance, clean daemon shutdown, and stricter local data security. Fixed DNS recovery, wake-up self-heal, and UI stability."
+    "tr": "Beta: Şifreli DNS yedekleri (alternatif DoH ve DoT) ve şifresiz geçiş uyarısı eklendi. Bölünmüş tünelleme, QUIC geçişi, yan süreç zaman aşımı ve destek tanıları iyileştirildi.",
+    "en": "Beta: Added tiered encrypted DNS failover (alternative DoH and DoT) with a plaintext fallback notice. Improved split tunneling, QUIC fallback, sidecar TCP timeouts, and diagnostics."
   }
 }

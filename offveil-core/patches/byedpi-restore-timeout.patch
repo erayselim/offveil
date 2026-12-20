@@ -1,0 +1,66 @@
+diff --git a/conev.h b/conev.h
+--- a/conev.h
++++ b/conev.h
+@@ -82,6 +82,8 @@
+     unsigned int round_count;
++    unsigned int saved_timeout;
++    bool timeout_saved;
+     
+     struct desync_params *dp;
+     uint64_t dp_mask;
+     int detect;
+     bool mark; //
+diff --git a/extend.c b/extend.c
+--- a/extend.c
++++ b/extend.c
+@@ -450,6 +450,29 @@
+ }
+ 
+ 
++// AUTO_POST still needs to observe resets, but bulk transfers should use
++// the socket's original retransmission budget after the setup rounds.
++static void save_timeout(struct eval *remote)
++{
++#if defined(_WIN32)
++    int opt = TCP_MAXRT;
++#elif defined(__APPLE__) && defined(TCP_RXT_CONNDROPTIME)
++    int opt = TCP_RXT_CONNDROPTIME;
++#else
++    return;
++#endif
++#if defined(_WIN32) || (defined(__APPLE__) && defined(TCP_RXT_CONNDROPTIME))
++    socklen_t len = sizeof(remote->saved_timeout);
++    if (!remote->timeout_saved &&
++            getsockopt(remote->fd, IPPROTO_TCP, opt,
++                (char *)&remote->saved_timeout, &len) == 0 &&
++            len == sizeof(remote->saved_timeout)) {
++        remote->timeout_saved = true;
++    }
++#endif
++}
++
++
+ static int setup_conn(struct eval *client, const char *buffer, ssize_t n)
+ {
+     if (params.cache_file) {
+@@ -480,6 +504,9 @@
+     }
+     client->dp = dp;
+     
++    if (params.timeout && (params.auto_level & AUTO_POST)) {
++        save_timeout(client->pair);
++    }
+     if (params.timeout 
+             && set_timeout(client->pair->fd, params.timeout)) {
+         return -1;
+@@ -495,6 +522,10 @@
+ static int cancel_setup(struct eval *remote)
+ {
++    if (remote->timeout_saved) {
++        set_timeout(remote->fd, remote->saved_timeout);
++        remote->timeout_saved = false;
++    }
+     if (params.timeout && !(params.auto_level & AUTO_POST) &&
+             set_timeout(remote->fd, 0)) {
+         return -1;
+     }

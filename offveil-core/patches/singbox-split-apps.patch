@@ -1,0 +1,133 @@
+diff --git a/common/process/searcher_windows.go b/common/process/searcher_windows.go
+index 3969535..f88f68d 100644
+--- a/common/process/searcher_windows.go
++++ b/common/process/searcher_windows.go
+@@ -34,6 +34,11 @@ func (s *windowsSearcher) Close() error {
+ 
+ func (s *windowsSearcher) FindProcessInfo(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+ 	pid, err := winiphlpapi.FindPid(network, source)
++	if err != nil && network == "udp" && source.Addr().Is4() {
++		if owner := mappedUDPOwner(source); owner != 0 {
++			pid, err = owner, nil
++		}
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -44,6 +49,30 @@ func (s *windowsSearcher) FindProcessInfo(ctx context.Context, network string, s
+ 	return &adapter.ConnectionOwner{ProcessID: pid, ProcessPath: path, UserId: -1}, nil
+ }
+ 
++// Only accept an unambiguous owner. A wildcard IPv6 socket alone does
++// not tell us whether IPV6_V6ONLY is set.
++func mappedUDPOwner(source netip.AddrPort) uint32 {
++	rows, err := winiphlpapi.GetExtendedUdp6Table()
++	if err != nil {
++		return 0
++	}
++	var owner uint32
++	for _, row := range rows {
++		if winiphlpapi.DwordToPort(row.DwLocalPort) != source.Port() {
++			continue
++		}
++		addr := netip.AddrFrom16(row.UcLocalAddr)
++		if addr.Unmap() != source.Addr() && !addr.IsUnspecified() {
++			continue
++		}
++		if owner != 0 && owner != row.DwOwningPid {
++			return 0
++		}
++		owner = row.DwOwningPid
++	}
++	return owner
++}
++
+ func getProcessPath(pid uint32) (string, error) {
+ 	switch pid {
+ 	case 0:
+diff --git a/experimental/clashapi/server.go b/experimental/clashapi/server.go
+index 950dca0..1d9a21e 100644
+--- a/experimental/clashapi/server.go
++++ b/experimental/clashapi/server.go
+@@ -118,6 +118,19 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
+ 		r.Get("/logs", getLogs(s.ctx, logFactory))
+ 		r.Get("/traffic", traffic(s.ctx, trafficManager))
+ 		r.Get("/version", version)
++		r.Put("/offveil/split-apps", func(w http.ResponseWriter, req *http.Request) {
++			set, found := s.router.RuleSet("split-apps")
++			local, ok := set.(interface{ ReloadLocal() error })
++			if !found || !ok || options.Secret == "" {
++				http.NotFound(w, req)
++				return
++			}
++			if err := local.ReloadLocal(); err != nil {
++				w.WriteHeader(http.StatusInternalServerError)
++				return
++			}
++			w.WriteHeader(http.StatusNoContent)
++		})
+ 		r.Mount("/configs", configRouter(s, logFactory))
+ 		r.Mount("/proxies", proxyRouter(s, s.router))
+ 		r.Mount("/rules", ruleRouter(s.router))
+diff --git a/route/process_cache.go b/route/process_cache.go
+index f99ceba..f0135ca 100644
+--- a/route/process_cache.go
++++ b/route/process_cache.go
+@@ -31,12 +31,18 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
+ 		return entry.result, entry.err
+ 	}
+ 	result, err := process.FindProcessInfo(r.processSearcher, ctx, network, source, destination)
+-	r.processCache.Add(key, processCacheEntry{result: result, err: err})
++	// A socket can become visible between TUN pre-match and routing.
++	if err == nil && result != nil && result.ProcessPath != "" {
++		r.processCache.Add(key, processCacheEntry{result: result})
++	}
+ 	return result, err
+ }
+ 
+ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {
+-	if r.processSearcher == nil || metadata.ProcessInfo != nil || !r.isLocalSource(metadata.Source.Addr) {
++	// The interface monitor may not have observed offveil's new TUN yet.
++	localTUN := metadata.Inbound == "tun-in" && metadata.InboundType == "tun" &&
++		metadata.Source.Addr == netip.AddrFrom4([4]byte{10, 87, 0, 1})
++	if r.processSearcher == nil || metadata.ProcessInfo != nil || (!localTUN && !r.isLocalSource(metadata.Source.Addr)) {
+ 		return
+ 	}
+ 	var originDestination netip.AddrPort
+diff --git a/route/rule/rule_set_local.go b/route/rule/rule_set_local.go
+index ed873d7..86d2175 100644
+--- a/route/rule/rule_set_local.go
++++ b/route/rule/rule_set_local.go
+@@ -31,6 +31,8 @@ type LocalRuleSet struct {
+ 	logger     logger.Logger
+ 	tag        string
+ 	access     sync.RWMutex
++	reloadMu   sync.Mutex
++	localPath  string
+ 	rules      []adapter.HeadlessRule
+ 	metadata   adapter.RuleSetMetadata
+ 	fileFormat string
+@@ -57,6 +59,7 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, options option.R
+ 	} else {
+ 		filePath := filemanager.BasePath(ctx, options.LocalOptions.Path)
+ 		filePath, _ = filepath.Abs(filePath)
++		ruleSet.localPath = filePath
+ 		err := ruleSet.reloadFile(filePath)
+ 		if err != nil {
+ 			return nil, err
+@@ -96,7 +99,15 @@ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.H
+ 	return nil
+ }
+ 
++// ReloadLocal reads only the configured file. Serialize it with fswatch so
++// an older, slower parse cannot replace a just-confirmed rule set.
++func (s *LocalRuleSet) ReloadLocal() error {
++	return s.reloadFile(s.localPath)
++}
++
+ func (s *LocalRuleSet) reloadFile(path string) error {
++	s.reloadMu.Lock()
++	defer s.reloadMu.Unlock()
+ 	var ruleSet option.PlainRuleSetCompat
+ 	switch s.fileFormat {
+ 	case C.RuleSetFormatSource, "":

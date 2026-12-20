@@ -86,7 +86,7 @@ func TestNativeSingBoxTLSRecordFragmentSplitsHRRSecondClientHello(t *testing.T) 
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		DNSNames:     []string{"discord.com"},
+		DNSNames:     []string{"gateway.discord.gg"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -190,7 +190,7 @@ func TestNativeSingBoxTLSRecordFragmentSplitsHRRSecondClientHello(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	didHRR, err := tlshrr.Probe(ctx, conn, "discord.com")
+	didHRR, err := tlshrr.Probe(ctx, conn, "gateway.discord.gg")
 	_ = conn.Close()
 	if err != nil {
 		t.Fatalf("HRR probe through sing-box tls_record_fragment failed: %v; stderr=%s", err, stderr.String())
@@ -200,13 +200,13 @@ func TestNativeSingBoxTLSRecordFragmentSplitsHRRSecondClientHello(t *testing.T) 
 	}
 
 	got := <-observedCh
-	if got.f1 < 2 {
+	if got.f1 < 3 {
 		t.Fatalf("ClientHello #1 was not split by sing-box tls_record_fragment: %+v", got)
 	}
 	if !got.ccs {
 		t.Fatalf("expected ChangeCipherSpec before ClientHello #2: %+v", got)
 	}
-	if got.f2 < 2 {
+	if got.f2 < 3 {
 		t.Fatalf("ClientHello #2 after HRR was not split by sing-box tls_record_fragment (singbox-tlsfragment-hrr.patch missing?): %+v", got)
 	}
 }

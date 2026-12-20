@@ -256,6 +256,31 @@ func TestEngineSplitTunnelPreservedAcrossSelfHeal(t *testing.T) {
 	}
 }
 
+func TestSplitModeFailureRestoresStoredConfig(t *testing.T) {
+	store, err := splittunnel.OpenStore(filepath.Join(t.TempDir(), "split.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := newTestEngine(t).WithSplitTunnelStore(store).WithTunnelStart(func(cfg tunnel.Config) (tunnel.Session, error) {
+		if cfg.SplitTunnelMode == "inclusive" {
+			return nil, os.ErrPermission
+		}
+		return tunnel.NewFakeSession(tunnel.Info{Up: true, Healthy: true, ProviderID: tunnel.ProviderDesync}), nil
+	})
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop()
+	_, err = eng.SetSplitTunnel(splittunnel.Config{Mode: splittunnel.ModeInclusive, Apps: []splittunnel.AppEntry{{Path: testAppPath("Test")}}})
+	if err == nil {
+		t.Fatal("accepted failed mode switch")
+	}
+	saved, err := splittunnel.OpenStore(store.Path())
+	if err != nil || saved.Get().Mode != splittunnel.ModeAll || eng.SplitTunnel().Mode != splittunnel.ModeAll {
+		t.Fatalf("rollback failed: %v", err)
+	}
+}
+
 func TestEngineSplitTunnelSavedWhenStopped(t *testing.T) {
 	dir := t.TempDir()
 	store, err := splittunnel.OpenStore(filepath.Join(dir, "split-tunnel.json"))

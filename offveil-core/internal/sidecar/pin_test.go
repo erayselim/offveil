@@ -76,6 +76,14 @@ func TestDarwinFetchScriptsPinWindowsVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, script := range [][]byte{winDPI, darDPI} {
+		if !strings.Contains(string(script), "byedpi-restore-timeout.patch") {
+			t.Fatal("missing TCP timeout restore patch")
+		}
+	}
+	if !strings.Contains(string(buildGo), "singbox-split-apps.patch") {
+		t.Fatal("missing split reload patch")
+	}
 	if !strings.Contains(string(buildGo), "singbox-tlsfragment-hrr.patch") {
 		t.Fatal("sing-box HRR patch missing from build.go")
 	}

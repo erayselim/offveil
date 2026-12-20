@@ -172,23 +172,23 @@ func (c *clashControl) closeConnection(ctx context.Context, id string) error {
 	return nil
 }
 
-func (c *clashControl) closeAllConnections(ctx context.Context) error {
+func (c *clashControl) reloadSplitRules(ctx context.Context) error {
 	if c == nil {
 		return fmt.Errorf("clash control unavailable")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+c.addr+"/connections", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+c.addr+"/offveil/split-apps", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
 	resp, err := clashHTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("close all connections: %w", err)
+		return fmt.Errorf("reload split rules: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("close all connections: HTTP %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("reload split rules: HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

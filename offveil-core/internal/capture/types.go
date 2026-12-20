@@ -66,6 +66,7 @@ type AdapterInfo struct {
 	IPv4Metric   uint32   `json:"ipv4_metric,omitempty"`
 	Gateways     []string `json:"gateways,omitempty"`
 	UnicastAddrs []string `json:"unicast,omitempty"`
+	Virtual      bool     `json:"virtual,omitempty"`
 	IsTUNLike    bool     `json:"is_tun_like,omitempty"`
 }
 

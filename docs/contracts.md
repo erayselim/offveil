@@ -95,13 +95,15 @@ explains it:
 | (none) | Açık | All layers up, persistent canaries open |
 | `dns_only_fallback` | Sınırlı koruma | Filtering measured, TCP layer could not start; DNS still on |
 | `desync_fallback` | Sınırlı koruma | Local ByeDPI helper unavailable; gateway uses built-in `tls_record_fragment` and retries helper periodically |
+| `dns_plain_fallback` | Sınırlı koruma | Encrypted DNS tiers (primary DoH, alternative DoH, DoT) are unreachable; local stub temporarily uses unencrypted UDP and probes recovery in the background |
 | `group_unreachable` | Sınırlı koruma | A persistent group opens on no path |
 | `offline` | Bağlantı yok | Neutral controls fail on the physical interface too |
 | `recovering` | Yeniden bağlanıyor | A required component is restarting (`transition=transport_recovery`) |
 | `dns_unavailable`, `component_unavailable` | Bozuldu | Broken; `last_error` is set |
 
 `network.mode` is `dns_only` (no filtering measured, no TUN), `selective` (TUN
-and helper, or built-in `tls_record_fragment` fallback) or `fallback`. `layers.tcp`
+and helper, or built-in `tls_record_fragment` fallback) or `fallback`. `layers.dns`
+is `up`, `plain_fallback` or `down`. `layers.tcp`
 is `off`, `up`, `fallback`, `failed` or `down`. `layers.tunnel` is `off`, `ready`
 (a tunnel exists in the gateway) or `up` (a group uses it). `groups[].path` is
 `desync`, `tunnel` or `direct` (DNS-only modes). Group IDs and labels come from

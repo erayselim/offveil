@@ -15,6 +15,7 @@ const (
 	gaaFlagIncludeGateways = 0x0080
 	gaaFlagIncludePrefix   = 0x0010
 	ifTypeSoftwareLoopback = 24
+	ifTypePropVirtual      = 53
 	ifTypeTunnel           = 131
 	ifOperStatusUp         = 1
 )
@@ -82,6 +83,7 @@ func listAdapters() ([]AdapterInfo, error) {
 			LUID:        aa.Luid,
 			IPv4Metric:  aa.Ipv4Metric,
 			OperStatus:  operStatusString(aa.OperStatus),
+			Virtual:     aa.IfType == ifTypePropVirtual,
 			IsTUNLike:   aa.IfType == ifTypeTunnel || aa.IfType == ifTypeSoftwareLoopback,
 		}
 		for addr := aa.FirstUnicastAddress; addr != nil; addr = addr.Next {

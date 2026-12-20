@@ -267,6 +267,18 @@ func TestWindowsScopeDetection(t *testing.T) {
 	}
 }
 
+func TestWindowsVersionSiblingsDoNotExpandParent(t *testing.T) {
+	for _, tc := range []struct{ selected, updated, other string }{
+		{"C:/Apps/Roblox/Versions/version-0123456789abcdef/RobloxPlayerBeta.exe", "C:/Apps/Roblox/Versions/version-deadbeef01234567/RobloxPlayerBeta.exe", "C:/Apps/Roblox/Versions/other/game.exe"},
+		{"C:/Apps/Opera GX/115.0.1234.5/opera.exe", "C:/Apps/Opera GX/116.0.4321.8/opera.exe", "C:/Apps/Opera GX/Downloads/other.exe"},
+	} {
+		m, err := compileMatcherForPlatform(Config{Mode: ModeInclusive, Apps: []AppEntry{{Path: tc.selected}}}, nil, platformWindows)
+		if err != nil || !m.MatchesApp(tc.selected) || !m.MatchesApp(tc.updated) || m.MatchesApp(tc.other) {
+			t.Fatalf("%+v err=%v", tc, err)
+		}
+	}
+}
+
 func TestDarwinScopeDetection(t *testing.T) {
 	cases := []struct {
 		name      string

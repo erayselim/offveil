@@ -48,6 +48,9 @@ type ScanConfig struct {
 	Timeout time.Duration
 	// PerStrategy caps each candidate probe (default ScanPerStrategyTimeout).
 	PerStrategy time.Duration
+	// VerifyWrapped also try the deployment chain on the isolated port before
+	// replacing the live helper. Both trials share the overall scan deadline.
+	VerifyWrapped bool
 	// Concurrency bounds isolated trial helpers; defaults to three (maximum four).
 	Concurrency int
 	// Candidates defaults to NativeScanCandidates().
@@ -198,6 +201,10 @@ func Scan(ctx context.Context, cfg ScanConfig) ScanResult {
 					return
 				}
 				tried, ok := scanTrial(sctx, cfg, cand.strategy, cfg.BasePort+cand.index, hosts, startFn)
+				if ok && cfg.VerifyWrapped {
+					wrapped := PassThroughFirst(cand.strategy)
+					tried, ok = scanTrial(sctx, cfg, wrapped, cfg.BasePort+cand.index, hosts, startFn)
+				}
 				results <- completed{cand, tried, ok}
 				if ok {
 					cancel()

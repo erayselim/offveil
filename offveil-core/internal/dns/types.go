@@ -72,7 +72,9 @@ type Info struct {
 	IPv4Only       bool     `json:"ipv4_only,omitempty"`
 	Queries        uint64   `json:"queries"`
 	PlainFallbacks uint64   `json:"plain_fallbacks"`
-	DoHMode        string   `json:"doh_mode,omitempty"` // doh | plain_skip | recovering
+	DoHMode        string   `json:"doh_mode,omitempty"`         // doh | plain_skip | recovering
+	Transport      string   `json:"transport,omitempty"`        // doh_primary | doh_alt | dot | plain
+	LastErrorClass string   `json:"last_error_class,omitempty"` // PII-free failure class
 	LastPoisonID   string   `json:"last_poison_id,omitempty"`
 	LastPoisonHost string   `json:"last_poison_host,omitempty"`
 }

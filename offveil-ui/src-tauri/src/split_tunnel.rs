@@ -72,11 +72,8 @@ pub fn set_config(app: &AppHandle, cfg: SplitTunnelConfig) -> Result<SplitTunnel
 
 /// Push offline split-tunnel changes to core when a pending marker exists.
 /// Safe to call right before `core_ipc::start()` or from `autoconnect`.
-pub fn sync_pending_in_dir(dir: &Path) {
-    if !pending_path(dir).is_file() {
-        return;
-    }
-    let _ = sync_pending_with(dir, core_ipc::split_tunnel_set);
+pub fn sync_pending_in_dir(dir: &Path) -> Result<(), String> {
+    sync_pending_with(dir, core_ipc::split_tunnel_set).map(|_| ())
 }
 
 fn get_config_in<FG, FS>(dir: &Path, get_fn: FG, set_fn: FS) -> Result<SplitTunnelConfig, String>
@@ -444,7 +441,15 @@ fn resolve_picked_path(path: &Path) -> Option<SplitTunnelApp> {
         } else {
             path.to_string_lossy().into_owned()
         };
-        let cleaned = clean_windows_path(&resolved).ok()?;
+        // Normalize short names and junctions once, when the user picks the file.
+        let canonical = std::fs::canonicalize(&resolved).ok();
+        let cleaned = clean_windows_path(
+            canonical
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or(&resolved),
+        )
+        .ok()?;
         if is_offveil_binary(&cleaned, true) {
             return None;
         }
@@ -1010,7 +1015,11 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
 fn read_c_ansi(data: &[u8], off: usize) -> Option<String> {
     let slice = data.get(off..)?;
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let bytes = &slice[..end];
+    decode_ansi(&slice[..end])
+}
+
+#[cfg(any(windows, test))]
+fn decode_ansi(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
     }
@@ -1212,7 +1221,7 @@ fn parse_lnk_bytes(data: &[u8]) -> Option<ParsedLnk> {
         } else {
             let slice = data.get(*cur..cur.checked_add(count)?)?;
             *cur += count;
-            Some(String::from_utf8_lossy(slice).into_owned())
+            decode_ansi(slice)
         }
     };
 
@@ -1829,6 +1838,19 @@ mod tests {
         // TerminalBlock
         buf.extend_from_slice(&0u32.to_le_bytes());
         buf
+    }
+
+    #[test]
+    fn lnk_string_data_uses_the_same_ansi_code_page_as_link_info() {
+        let mut bytes = build_test_lnk(None, None, None);
+        bytes[20..24].copy_from_slice(&FLAG_HAS_ARGUMENTS.to_le_bytes());
+        bytes.truncate(LNK_HEADER_SIZE as usize);
+        let text = b"\xddstanbul";
+        bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(text);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let parsed = parse_lnk_bytes(&bytes).unwrap();
+        assert_eq!(parsed.arguments, read_c_ansi(text, 0));
     }
 
     #[test]

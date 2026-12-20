@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sync"
+	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/desync"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
@@ -157,6 +158,18 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	requiredHRR := append([]string(nil), target.hrrHosts...)
 	for _, st := range siblingTargets {
 		requiredHRR = appendUniqueStrings(requiredHRR, st.hrrHosts...)
+		requiredTLS12 = appendUniqueStrings(requiredTLS12, st.tls12Hosts...)
+	}
+	// Allow more waves of parallel checks on high-latency networks,
+	// while retaining the total scan deadline.
+	perTrial := desync.ScanPerStrategyTimeout
+	if e.classification != nil {
+		for _, check := range e.classification.Checks {
+			if check.Group == "" && check.Class == string(tunnel.FailOK) && check.MS >= 1000 {
+				perTrial += min(4*time.Second, time.Duration(check.MS)*time.Millisecond*2)
+				break
+			}
+		}
 	}
 	original, dataplane, cfg := e.des, e.tun, *e.desyncConfig
 	ctx, start, scan := e.sessionContextLocked(), e.startDesync, e.scanDesync
@@ -172,9 +185,11 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	e.publishOperationLocked("desync_scan")
 	e.mu.Unlock()
 	result := scan(ctx, desync.ScanConfig{
-		Required: required, RequiredTLS12: requiredTLS12, RequiredHRR: requiredHRR, VerifyHosts: hosts, VerifyQuorum: 2, Candidates: candidates,
-		Timeout: desync.ScanEnvTimeout(), SkipIDs: map[string]struct{}{desync.BaseID(cfg.Strategy.ID): {}},
-		Start: desync.StartFunc(start), Resolve: cfg.Resolve, AssignJob: cfg.AssignJob,
+		Required: required, RequiredTLS12: requiredTLS12, RequiredHRR: requiredHRR,
+		VerifyHosts: hosts, VerifyQuorum: 2, Candidates: candidates,
+		Timeout: desync.ScanEnvTimeout(), PerStrategy: perTrial, VerifyWrapped: true,
+		SkipIDs: map[string]struct{}{desync.BaseID(cfg.Strategy.ID): {}},
+		Start:   desync.StartFunc(start), Resolve: cfg.Resolve, AssignJob: cfg.AssignJob,
 		BinaryPath: cfg.BinaryPath, ConnIP: cfg.ConnIP, BindInterface: cfg.BindInterface,
 	})
 	e.mu.Lock()
@@ -213,7 +228,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	}
 	e.des = nil
 	winner := cfg
-	winner.Strategy, winner.ProbeHost, winner.ProbeTimeout = desync.PassThroughFirst(result.Strategy), "", desync.ScanPerStrategyTimeout
+	winner.Strategy, winner.ProbeHost, winner.ProbeTimeout = desync.PassThroughFirst(result.Strategy), "", perTrial
 	e.mu.Unlock()
 	next, err := start(winner)
 	verified := err == nil && next != nil && next.Info().Up && ctx.Err() == nil

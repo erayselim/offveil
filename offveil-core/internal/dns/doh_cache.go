@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"strings"
 	"time"
@@ -81,7 +82,7 @@ func (c *DoHClient) exchangeShared(ctx context.Context, msg *mdns.Msg, plain boo
 		key = "plain:" + string(packed)
 		budget = plainUDPBudget
 	}
-	now := time.Now()
+	now := c.now()
 	c.queriesMu.Lock()
 	if cached, ok := c.cache[key]; !plain && ok {
 		if now.Before(cached.expires) {
@@ -139,7 +140,7 @@ func (c *DoHClient) resolveFlight(ctx context.Context, key string, packed []byte
 	}
 	if !plain && err == nil && ctx.Err() == nil && f.generation == c.generation {
 		if ttl := cacheableTTL(query, response, c.poison); ttl > 0 {
-			now := time.Now()
+			now := c.now()
 			if c.cache == nil {
 				c.cache = make(map[string]dohCacheEntry, 64)
 			}
@@ -178,8 +179,8 @@ func (c *DoHClient) releaseFlight(key string, f *dohFlight) {
 	}
 }
 
-// ResetCache also detaches old in-flight requests so their results cannot fill
-// the new network's cache or be joined by questions on the new network.
+// ResetCache also detaches old in-flight requests and cancels any background
+// recovery probe so old results cannot contaminate the new network's state.
 func (c *DoHClient) ResetCache() {
 	c.queriesMu.Lock()
 	c.generation++
@@ -187,11 +188,24 @@ func (c *DoHClient) ResetCache() {
 	c.flights = nil
 	c.queriesMu.Unlock()
 	c.mu.Lock()
-	c.preferred = ""
+	c.probeGen++
+	probeCancel := c.probeCancel
+	c.probeCancel = nil
+	c.probing = false
+	c.retryPrimary = time.Time{}
+	if len(c.endpoints) > 0 {
+		c.preferred = c.endpoints[0]
+	}
 	c.failStreak = 0
+	c.skipBackoff = 0
 	c.skipUntil = time.Time{}
 	c.mode = "doh"
+	c.transport = TransportDoHPrimary
+	c.lastErrorClass = ""
 	c.mu.Unlock()
+	if probeCancel != nil {
+		probeCancel()
+	}
 }
 
 // Close releases cached answers, in-flight work and idle HTTPS connections.
@@ -203,6 +217,16 @@ func (c *DoHClient) Close() {
 	c.queriesMu.Unlock()
 	c.ResetCache()
 	c.client.CloseIdleConnections()
+	c.mu.Lock()
+	pinned := make([]*http.Client, 0, len(c.pinnedClients))
+	for _, cli := range c.pinnedClients {
+		pinned = append(pinned, cli)
+	}
+	c.pinnedClients = nil
+	c.mu.Unlock()
+	for _, cli := range pinned {
+		cli.CloseIdleConnections()
+	}
 }
 
 func cacheableTTL(query, response *mdns.Msg, poison *PoisonSet) time.Duration {

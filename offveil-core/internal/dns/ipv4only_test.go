@@ -25,14 +25,24 @@ func (w *captureWriter) TsigStatus() error           { return nil }
 func (w *captureWriter) TsigTimersOnly(bool)         {}
 func (w *captureWriter) Hijack()                     {}
 
-func TestIPv4OnlyAnswersAAAAWithoutUpstream(t *testing.T) {
+func newPlainOnlyTestClient(t *testing.T, fn func(context.Context, *mdns.Msg) (*mdns.Msg, string, error)) *DoHClient {
+	t.Helper()
 	client := NewDoHClient(nil)
+	t.Cleanup(client.Close)
 	client.endpoints = nil
+	client.altEndpoints = nil
+	client.dotEndpoints = nil
+	client.preferred = ""
+	client.plainExchange = fn
+	return client
+}
+
+func TestIPv4OnlyAnswersAAAAWithoutUpstream(t *testing.T) {
 	upstream := 0
-	client.plainExchange = func(context.Context, *mdns.Msg) (*mdns.Msg, string, error) {
+	client := newPlainOnlyTestClient(t, func(context.Context, *mdns.Msg) (*mdns.Msg, string, error) {
 		upstream++
 		return nil, "", errors.New("offline")
-	}
+	})
 	stub := NewStub(client, nil)
 	stub.SetIPv4Only(true)
 	req := new(mdns.Msg)
@@ -64,9 +74,7 @@ func TestStripIPv6HintsKeepsOtherParameters(t *testing.T) {
 }
 
 func TestStripH3ALPNTargetsProtectedSuffixesOnly(t *testing.T) {
-	client := NewDoHClient(nil)
-	client.endpoints = nil
-	client.plainExchange = func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
+	client := newPlainOnlyTestClient(t, func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
 		qname := req.Question[0].Name
 		rr, err := mdns.NewRR(qname + ` 60 IN HTTPS 1 . alpn="h3,h3-29,h2" ipv4hint="192.0.2.1"`)
 		if err != nil {
@@ -76,7 +84,7 @@ func TestStripH3ALPNTargetsProtectedSuffixesOnly(t *testing.T) {
 		resp.SetReply(req)
 		resp.Answer = []mdns.RR{rr}
 		return resp, "test", nil
-	}
+	})
 	stub := NewStub(client, nil)
 	stub.SetQUICDropSuffixes([]string{"discord.com"})
 
@@ -133,9 +141,7 @@ func TestPoisonWithExtraAndDoHOrder(t *testing.T) {
 }
 
 func TestExtraSectionStripsIPv6HintsAAAAAndH3ALPN(t *testing.T) {
-	client := NewDoHClient(nil)
-	client.endpoints = nil
-	client.plainExchange = func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
+	client := newPlainOnlyTestClient(t, func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
 		ansA, err := mdns.NewRR(`app.example.test. 60 IN A 192.0.2.10`)
 		if err != nil {
 			return nil, "", err
@@ -158,7 +164,7 @@ func TestExtraSectionStripsIPv6HintsAAAAAndH3ALPN(t *testing.T) {
 		resp.Answer = []mdns.RR{ansA}
 		resp.Extra = append(resp.Extra, extraAAAA, extraA, extraHTTPS)
 		return resp, "test", nil
-	}
+	})
 	stub := NewStub(client, nil)
 	stub.SetIPv4Only(true)
 	stub.SetQUICDropSuffixes([]string{"example.test"})
@@ -194,9 +200,7 @@ func TestExtraSectionStripsIPv6HintsAAAAAndH3ALPN(t *testing.T) {
 }
 
 func TestSetQUICDropAllRespectsExclusions(t *testing.T) {
-	client := NewDoHClient(nil)
-	client.endpoints = nil
-	client.plainExchange = func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
+	client := newPlainOnlyTestClient(t, func(_ context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
 		qname := req.Question[0].Name
 		rr, err := mdns.NewRR(qname + ` 60 IN HTTPS 1 . alpn="h3,h2" ipv4hint="192.0.2.1"`)
 		if err != nil {
@@ -206,7 +210,7 @@ func TestSetQUICDropAllRespectsExclusions(t *testing.T) {
 		resp.SetReply(req)
 		resp.Answer = []mdns.RR{rr}
 		return resp, "test", nil
-	}
+	})
 	stub := NewStub(client, nil)
 	stub.SetQUICDropAll(true, []string{"excluded.test", "tunneled.test"})
 
@@ -255,7 +259,10 @@ func TestDoHSupportsHTTP3(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			client := NewDoHClient(nil)
+			t.Cleanup(client.Close)
 			client.endpoints = []string{"https://doh.test/dns-query"}
+			client.altEndpoints = nil
+			client.dotEndpoints = nil
 			client.preferred = "https://doh.test/dns-query"
 			client.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				reqMsg := new(mdns.Msg)

@@ -108,6 +108,38 @@ func TestTrackerMultiLevelPropagationAndBlacklistWindows(t *testing.T) {
 	}
 }
 
+func TestTrackerFailedConfirmationRestoresPreviousFile(t *testing.T) {
+	plat := platformWindows
+	cfg := Config{Mode: ModeInclusive, Apps: []AppEntry{{Path: "C:/Apps/Old/old.exe"}}}
+	file := filepath.Join(t.TempDir(), "split.json")
+	var calls int
+	tr, err := NewTracker(TrackerOptions{platform: &plat, Config: cfg, RuleSetPath: file,
+		Scanner: func(context.Context) ([]ProcessInfo, error) { return nil, nil },
+		Confirm: func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return os.ErrPermission
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := Config{Mode: ModeInclusive, Apps: []AppEntry{{Path: "C:/Apps/New/new.exe"}}}
+	if _, err = tr.UpdateConfig(context.Background(), next); err == nil {
+		t.Fatal("unconfirmed change accepted")
+	}
+	want, _ := compileRuleSetForPlatform(cfg, nil, plat)
+	got, err := os.ReadFile(file)
+	if err != nil || string(got) != string(want) || calls != 2 {
+		t.Fatalf("rollback failed: %v %d %s", err, calls, got)
+	}
+	if _, err = tr.UpdateConfig(context.Background(), next); err != nil || calls != 3 {
+		t.Fatalf("retry failed: %v", err)
+	}
+}
+
 func TestTrackerDarwinBundleAndShellBlacklist(t *testing.T) {
 	plat := platformDarwin
 	cfg := Config{

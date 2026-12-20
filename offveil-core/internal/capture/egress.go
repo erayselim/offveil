@@ -6,7 +6,8 @@ import (
 )
 
 // PickEgress chooses the best physical NIC for loop-prevention bind.
-// Lowest IPv4 metric among up adapters that have a gateway and are not TUN-like.
+// Prefer a physical adapter, retaining a usable virtual uplink for hosts
+// whose only default gateway lives on a virtual switch.
 func PickEgress(adapters []AdapterInfo) *EgressInfo {
 	var best *AdapterInfo
 	for i := range adapters {
@@ -16,7 +17,7 @@ func PickEgress(adapters []AdapterInfo) *EgressInfo {
 		if a.OperStatus != "up" || a.IsTUNLike || strings.EqualFold(a.Name, AdapterName) || len(a.Gateways) == 0 {
 			continue
 		}
-		if best == nil || a.IPv4Metric < best.IPv4Metric {
+		if best == nil || (best.Virtual && !a.Virtual) || (best.Virtual == a.Virtual && a.IPv4Metric < best.IPv4Metric) {
 			best = a
 		}
 	}

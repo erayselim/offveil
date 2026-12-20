@@ -131,7 +131,7 @@ fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
         return Err("quitting".into());
     }
     if let Ok(s) = core_ipc::status() {
-        split_tunnel::sync_pending_in_dir(config_dir);
+        split_tunnel::sync_pending_in_dir(config_dir)?;
         if s.protection || s.state == "starting" {
             return Ok(());
         }
@@ -140,7 +140,7 @@ fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
     if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) || disabled.is_file() {
         return Err("quitting".into());
     }
-    split_tunnel::sync_pending_in_dir(config_dir);
+    split_tunnel::sync_pending_in_dir(config_dir)?;
     if let Ok(s) = core_ipc::status() {
         if s.protection || s.state == "starting" {
             return Ok(());

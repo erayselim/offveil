@@ -19,6 +19,19 @@ func TestPickEgressPrefersLowerMetric(t *testing.T) {
 	}
 }
 
+func TestVirtualAdapterIsOnlyAFallback(t *testing.T) {
+	v := capture.AdapterInfo{Name: "Virtual", OperStatus: "up", Virtual: true, IPv4Metric: 1, Gateways: []string{"10.0.0.1"}}
+	p := capture.AdapterInfo{Name: "Ethernet", OperStatus: "up", IPv4Metric: 20, Gateways: []string{"192.168.1.1"}}
+	for _, list := range [][]capture.AdapterInfo{{v, p}, {p, v}} {
+		if got := capture.PickEgress(list); got == nil || got.Name != p.Name {
+			t.Fatalf("wrong adapter: %+v", got)
+		}
+	}
+	if got := capture.PickEgress([]capture.AdapterInfo{v}); got == nil || got.Name != v.Name {
+		t.Fatal("lost the only uplink")
+	}
+}
+
 func TestPickEgressCopiesIPv4(t *testing.T) {
 	adapters := []capture.AdapterInfo{
 		{

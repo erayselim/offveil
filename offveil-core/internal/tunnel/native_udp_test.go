@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -59,10 +60,19 @@ func TestNativeUDPClient(t *testing.T) {
 	var conn net.Conn
 	var udp *net.UDPConn
 	var err error
-	for range 32 {
-		conn, err = net.DialTimeout("tcp4", proxy, 2*time.Second)
+	for attempt := range 32 {
+		dialer := net.Dialer{Timeout: 2 * time.Second}
+		// Consecutive ephemeral TCP ports can all fall inside one Windows
+		// UDP exclusion range. Scatter retries across independent ports.
+		if attempt > 0 {
+			dialer.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20000 + rand.IntN(29000)}
+		}
+		conn, err = dialer.Dial("tcp4", proxy)
 		if err != nil {
-			t.Fatal(err)
+			if attempt == 0 {
+				t.Fatal(err)
+			}
+			continue
 		}
 		udp, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: conn.LocalAddr().(*net.TCPAddr).Port})
 		if err == nil {

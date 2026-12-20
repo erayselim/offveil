@@ -62,6 +62,8 @@ import {
   connectionState,
   isBrokenStatus as isBroken,
   isLimitedStatus,
+  isPlainDnsFallback,
+  type DnsStatus,
   type NetworkStatus,
 } from "./connection-status";
 import {
@@ -148,6 +150,7 @@ type Status = {
   last_error?: string | null;
   tunnel?: { retry_hint?: boolean; up?: boolean } | null;
   network?: NetworkStatus | null;
+  dns?: DnsStatus | null;
   split_tunnel?: SplitTunnelSummary | null;
 };
 
@@ -214,10 +217,19 @@ function copyFor(
     return { title: m.offline, hint: m.offlineHint };
   }
   if (connection === "limited") {
-    return { title: m.limited, hint: m.limitedHint };
+    return {
+      title: m.limited,
+      hint:
+        status?.network?.reason === "dns_plain_fallback"
+          ? m.dnsPlainFallbackHint
+          : m.limitedHint,
+    };
   }
   if (connection === "protected") {
-    return { title: m.protected, hint: m.protectedHint };
+    return {
+      title: m.protected,
+      hint: isPlainDnsFallback(status) ? m.dnsPlainFallbackHint : m.protectedHint,
+    };
   }
   return { title: m.notProtected, hint: m.notProtectedHint };
 }
@@ -800,6 +812,10 @@ export default function App() {
   const broken = isBroken(status);
   const on = protection && !broken;
   const { title, hint } = copyFor(locale, phase, status, busyKind);
+  const showExtraPlainDnsNote =
+    on &&
+    isPlainDnsFallback(status) &&
+    hint !== m.dnsPlainFallbackHint;
   const padOn = on || broken;
   const connection = connectionState(status);
   const reconnecting = connection === "reconnecting" || connection === "connecting" || connection === "disconnecting";
@@ -878,6 +894,7 @@ export default function App() {
                     <div className="protection-status">
                       <h2>{title}</h2>
                       <p>{hint}</p>
+                      {showExtraPlainDnsNote && <p>{m.dnsPlainFallbackHint}</p>}
                     </div>
                     <button
                       type="button"

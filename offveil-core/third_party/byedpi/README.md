@@ -8,7 +8,7 @@ under `patches/`.
 |--|--|
 | Version | 0.17.3 (patched) |
 | Commit | `7efde1b1296eaaa187b70e951894dde17527489c` |
-| Windows patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch` |
+| Windows patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch`, `byedpi-restore-timeout.patch` |
 | Binary | `ciadpi.exe` (Windows) / `ciadpi` (macOS) |
 
 Core starts it as a Job Object child on `127.0.0.1:18080`.
@@ -28,8 +28,9 @@ strategy applies only after a reset, timeout or missing ServerHello.
 
 When a canary group stays closed, a background `Scan` tries the built-in
 candidates plus signed ruleset candidates (tlsrec / split / disorder / fake with
-TTL 3–6 / OOB) with a 32-second budget, two isolated helpers and six seconds per
-trial. A candidate must open that group's canary and keep two of
+TTL 3–6 / OOB) with a 32-second budget, two isolated helpers and six to ten seconds per trial within the total budget.
+After setup, the timeout patch restores the socket's previous retransmission
+timeout when available. This keeps the short setup timeout out of bulk transfers. A candidate must open that group's canary and keep two of
 three neutral controls working, then pass again through the real helper and
 the gateway. Only that verified winner is stored under the network identity
 in `%ProgramData%\offveil\desync\desync-strategies.json`

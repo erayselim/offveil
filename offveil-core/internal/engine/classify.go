@@ -41,11 +41,12 @@ func forcedTCPLayer() bool {
 
 // HostCheck is one measured destination. Only ruleset hosts appear here.
 type HostCheck struct {
-	Host  string `json:"host"`
-	Group string `json:"group,omitempty"`
-	Path  string `json:"path"`
-	Class string `json:"class"`
-	MS    int64  `json:"ms"`
+	Stages *tunnel.DirectTimings `json:"stages,omitempty"`
+	Host   string                `json:"host"`
+	Group  string                `json:"group,omitempty"`
+	Path   string                `json:"path"`
+	Class  string                `json:"class"`
+	MS     int64                 `json:"ms"`
 }
 
 // Classification is the network's filtering verdict.
@@ -102,10 +103,14 @@ func measurePath(ctx context.Context, probe DirectProbe, host, group, path strin
 	sig := probe(ctx, host)
 	took := time.Since(start)
 	class := string(sig.Class)
-	if sig.Class == tunnel.FailOK && took >= slowHandshake {
+	handshake := took
+	if sig.Stages != nil {
+		handshake = time.Duration(sig.Stages.TLSMillis) * time.Millisecond
+	}
+	if group != "" && sig.Class == tunnel.FailOK && handshake >= slowHandshake {
 		class = "slow"
 	}
-	return HostCheck{Host: host, Group: group, Path: path, Class: class, MS: took.Milliseconds()}
+	return HostCheck{Stages: sig.Stages, Host: host, Group: group, Path: path, Class: class, MS: took.Milliseconds()}
 }
 
 func measureQUIC(ctx context.Context, probe DirectProbe, host, group string) HostCheck {
@@ -126,9 +131,8 @@ func filtered(class string) bool {
 	return true
 }
 
-// classifyNetwork probes neutral controls and the first host of each group in
-// parallel on the physical interface, measuring both TLS and QUIC Initial
-// filtering without hardcoding any application or site.
+// Also check Discord's event gateway when present in the signed host list.
+// A working home page alone cannot establish Gateway reachability.
 func classifyNetwork(ctx context.Context, probe, quicProbe DirectProbe, controls []string, groups []ruleset.CanaryGroup) Classification {
 	return classifyNetworkFull(ctx, probe, nil, quicProbe, controls, groups)
 }
@@ -142,8 +146,10 @@ func classifyNetworkFull(ctx context.Context, probe, tls12Probe, quicProbe Direc
 		jobs = append(jobs, job{host, ""})
 	}
 	for _, group := range groups {
-		if len(group.ProbeHosts) > 0 {
-			jobs = append(jobs, job{group.ProbeHosts[0], group.ID})
+		for i, host := range group.ProbeHosts {
+			if i == 0 || host == "gateway.discord.gg" {
+				jobs = append(jobs, job{host, group.ID})
+			}
 		}
 	}
 	var tls12Jobs []job
@@ -201,6 +207,8 @@ func classifyNetworkFull(ctx context.Context, probe, tls12Probe, quicProbe Direc
 	}
 	if quicProbe != nil {
 		controlQUICOK, canaryQUICBlocked := 0, 0
+		var failedControls []string
+		anySuccess := false
 		for _, qc := range quicRaw {
 			if qc.Class == string(tunnel.FailConfig) {
 				continue
@@ -209,20 +217,40 @@ func classifyNetworkFull(ctx context.Context, probe, tls12Probe, quicProbe Direc
 			if out.DPI == DPIOffline {
 				continue
 			}
+			anySuccess = anySuccess || qc.Class == string(tunnel.FailOK)
 			if qc.Group == "" {
 				if qc.Class == string(tunnel.FailOK) {
 					controlQUICOK++
 				} else if filtered(qc.Class) && tlsOK[qc.Host] {
 					// A control host's QUIC failure counts only when its TCP/TLS
 					// check succeeded, ruling out an origin outage.
-					out.QUICFiltered = true
+					failedControls = appendUniqueStrings(failedControls, qc.Host)
 				}
 				continue
 			}
 			if filtered(qc.Class) {
 				canaryQUICBlocked++
-				out.QUICFiltered = true
 			}
+		}
+		// Broad fallback needs two independent TLS-healthy controls to
+		// fail twice. A single slow destination stays scoped to its group.
+		if !anySuccess && len(failedControls) >= 2 && ctx.Err() == nil {
+			retries := make([]HostCheck, len(failedControls))
+			for i, host := range failedControls {
+				wg.Go(func() { retries[i] = measureQUIC(ctx, quicProbe, host, "") })
+			}
+			wg.Wait()
+			confirmed := 0
+			for _, r := range retries {
+				out.QUICChecks = append(out.QUICChecks, r)
+				if r.Class == string(tunnel.FailOK) {
+					anySuccess = true
+				}
+				if filtered(r.Class) {
+					confirmed++
+				}
+			}
+			out.QUICFiltered = ctx.Err() == nil && !anySuccess && confirmed >= 2
 		}
 		// Selective QUIC blocking on a canary while neutral controls pass QUIC
 		// proves per-destination SNI filtering even if a TLS 1.3 handshake

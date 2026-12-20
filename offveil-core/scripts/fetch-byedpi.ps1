@@ -47,7 +47,8 @@ try {
         }
         $patches = @(
             "byedpi-on-fin-client-close.patch",
-            "byedpi-hrr-clienthello.patch"
+            "byedpi-hrr-clienthello.patch",
+            "byedpi-restore-timeout.patch"
         )
         foreach ($patch in $patches) {
             $patchPath = Join-Path $PatchesDir $patch

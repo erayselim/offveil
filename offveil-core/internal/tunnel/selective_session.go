@@ -136,6 +136,28 @@ func (s *selectiveSession) SocksAddr() string      { return s.gw.SocksAddr() }
 func (s *selectiveSession) ProviderID() ProviderID { return s.gw.provider }
 func (s *selectiveSession) StderrClass() string    { return s.gw.stderrClass() }
 
+// WithProbeContext gives a monitor round one shared deadline across all
+// handshake variants without changing the gateway's lifetime.
+func (s *selectiveSession) WithProbeContext(ctx context.Context) Session {
+	return &roundSession{Session: s, gw: s.gw, ctx: ctx}
+}
+
+type roundSession struct {
+	Session
+	gw  *session
+	ctx context.Context
+}
+
+func (s *roundSession) ProbeTLS(host string) FailSignal {
+	return s.gw.probeTLSVersionContext(s.ctx, host, 0)
+}
+func (s *roundSession) ProbeTLS12(host string) FailSignal {
+	return s.gw.probeTLSVersionContext(s.ctx, host, tls.VersionTLS12)
+}
+func (s *roundSession) ProbeTLSHRR(host string) FailSignal {
+	return s.gw.probeTLSHRRContext(s.ctx, host)
+}
+
 func (s *selectiveSession) ProbeTLS(host string) FailSignal {
 	ctx := s.cfg.Context
 	if ctx == nil {
@@ -227,6 +249,12 @@ func (s *selectiveSession) SetGroupPath(ctx context.Context, group, path string)
 	return nil
 }
 
+// ReloadSplitRules returns only after the gateway has parsed and installed
+// the configured file. The caller never supplies a filesystem path.
+func (s *selectiveSession) ReloadSplitRules(ctx context.Context) error {
+	return s.cfg.clash.reloadSplitRules(ctx)
+}
+
 func (s *selectiveSession) SyncSplitConnections(ctx context.Context, shouldBypass func(processPath string) bool) error {
 	s.mu.Lock()
 	if s.closed {
@@ -242,33 +270,37 @@ func (s *selectiveSession) SyncSplitConnections(ctx context.Context, shouldBypas
 		ctx = context.Background()
 	}
 	if shouldBypass == nil {
-		return control.closeAllConnections(ctx)
+		return fmt.Errorf("split matcher unavailable")
 	}
 	conns, err := control.listConnections(ctx)
 	if err != nil {
-		return control.closeAllConnections(ctx)
+		return err
 	}
+	var firstErr error
 	for _, conn := range conns {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if conn.Metadata.Type != "tun/tun-in" {
 			continue
 		}
 		procPath := normalizeClashProcessPath(conn.Metadata.ProcessPath)
+		if procPath == "" || len(conn.Chains) == 0 {
+			continue
+		}
 		wantBypass := shouldBypass(procPath)
-		currentlyDirect := len(conn.Chains) > 0 && conn.Chains[0] == "direct"
+		currentlyDirect := conn.Chains[0] == "direct"
 		if currentlyDirect == wantBypass {
 			continue
 		}
-		if currentlyDirect && !wantBypass && strings.Contains(conn.Rule, "ip_is_private") {
+		if currentlyDirect && !strings.Contains(conn.Rule, "rule_set="+splitRuleSetTag) {
 			continue
 		}
-		if closeErr := control.closeConnection(ctx, conn.ID); closeErr != nil {
-			if fallbackErr := control.closeAllConnections(ctx); fallbackErr != nil {
-				return closeErr
-			}
-			return nil
+		if closeErr := control.closeConnection(ctx, conn.ID); closeErr != nil && firstErr == nil {
+			firstErr = closeErr
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *selectiveSession) Close() error {
@@ -280,4 +312,39 @@ func (s *selectiveSession) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 	return s.gw.Close()
+}
+
+// SplitStats contains counts only. Never export Clash metadata or process paths.
+type SplitStats struct {
+	Active          int `json:"active"`
+	Unresolved      int `json:"unresolved"`
+	Matched         int `json:"matched"`
+	MatchedBypassed int `json:"matched_bypassed"`
+	DynamicPaths    int `json:"dynamic_paths"`
+}
+
+func (s *selectiveSession) SplitStats(ctx context.Context, matches func(string) bool) (SplitStats, error) {
+	var out SplitStats
+	conns, err := s.cfg.clash.listConnections(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range conns {
+		if c.Metadata.Type != "tun/tun-in" {
+			continue
+		}
+		out.Active++
+		path := normalizeClashProcessPath(c.Metadata.ProcessPath)
+		if path == "" {
+			out.Unresolved++
+			continue
+		}
+		if matches(path) {
+			out.Matched++
+			if strings.Contains(c.Rule, "rule_set="+splitRuleSetTag) {
+				out.MatchedBypassed++
+			}
+		}
+	}
+	return out, nil
 }

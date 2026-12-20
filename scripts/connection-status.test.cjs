@@ -10,7 +10,7 @@ const source = ts.transpileModule(
 ).outputText;
 const exportsForTest = {};
 vm.runInNewContext(source, { exports: exportsForTest, Set });
-const { isBrokenStatus, isLimitedStatus, isOfflineStatus, connectionState } = exportsForTest;
+const { isBrokenStatus, isLimitedStatus, isOfflineStatus, isPlainDnsFallback, connectionState } = exportsForTest;
 
 const selective = (extra = {}) => ({
   state: "active", protection: true, last_error: null,
@@ -24,13 +24,32 @@ test("healthy layers are protected", () => {
   assert.equal(connectionState(selective({ network: { mode: "dns_only", coverage: "dns", healthy: true } })), "protected");
 });
 
-test("DNS-only fallback, desync fallback and an unreachable group are limited, not broken", () => {
-  for (const reason of ["dns_only_fallback", "desync_fallback", "group_unreachable"]) {
+test("DNS-only fallback, desync fallback, plaintext DNS fallback and an unreachable group are limited, not broken", () => {
+  for (const reason of ["dns_only_fallback", "desync_fallback", "dns_plain_fallback", "group_unreachable"]) {
     const status = selective({ network: { mode: "fallback", coverage: "dns", healthy: false, reason } });
     assert.equal(isLimitedStatus(status), true);
     assert.equal(isBrokenStatus(status), false);
     assert.equal(connectionState(status), "limited");
   }
+});
+
+test("plaintext DNS fallback is surfaced cleanly and clears on recovery or stop", () => {
+  const plainReason = selective({
+    network: { mode: "selective", coverage: "dns_web_desync", healthy: false, reason: "dns_plain_fallback", layers: { dns: "plain_fallback", tcp: "up", tunnel: "off" } },
+    dns: { doh_mode: "plain_skip", transport: "plain", plain_fallbacks: 4 },
+  });
+  assert.equal(connectionState(plainReason), "limited");
+  assert.equal(isPlainDnsFallback(plainReason), true);
+
+  const combined = selective({
+    network: { mode: "selective", coverage: "dns_web_tls_fragment", healthy: false, reason: "desync_fallback", layers: { dns: "plain_fallback", tcp: "fallback", tunnel: "off" } },
+    dns: { doh_mode: "plain_skip", transport: "plain", plain_fallbacks: 2 },
+  });
+  assert.equal(connectionState(combined), "limited");
+  assert.equal(isPlainDnsFallback(combined), true);
+
+  assert.equal(isPlainDnsFallback(selective({ dns: { doh_mode: "doh", transport: "doh_alt" } })), false);
+  assert.equal(isPlainDnsFallback({ state: "stopped", protection: false, dns: { doh_mode: "plain_skip" } }), false);
 });
 
 test("a missing internet connection is offline, not broken", () => {
