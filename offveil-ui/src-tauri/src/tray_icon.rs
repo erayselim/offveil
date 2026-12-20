@@ -33,9 +33,13 @@ pub fn refresh(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("Failed to set tray icon: {e}"))
 }
 
-pub fn set_preference(app: &AppHandle, variant: &str) -> Result<(), String> {
+pub fn init_preference(variant: &str) {
     // Old monochrome selections also migrate to System.
     FOLLOW_SYSTEM.store(variant != "default", Ordering::SeqCst);
+}
+
+pub fn set_preference(app: &AppHandle, variant: &str) -> Result<(), String> {
+    init_preference(variant);
     refresh(app)
 }
 

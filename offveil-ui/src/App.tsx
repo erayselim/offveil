@@ -84,9 +84,14 @@ import {
   type SplitTunnelConfig,
   type SplitTunnelSummary,
 } from "./split-tunnel";
-import { isUpdateActionPhase, isUpdateBusyPhase } from "./updates";
+import {
+  isUpdateActionPhase,
+  isUpdateBusyPhase,
+  type UpdateStateSnapshot,
+} from "./updates";
 import { useAppUpdates } from "./use-app-updates";
 import { useStatusPolling } from "./use-status-polling";
+import { usePanelIdle } from "./use-panel-idle";
 import {
   applyTheme,
   detectThemePref,
@@ -166,6 +171,14 @@ type DiagnosticsBundle = {
   sha256: string;
   version: string;
   note?: string;
+};
+
+type InitialSnapshot = {
+  cachedStatus: Status | null;
+  autostartOn: boolean;
+  autoconnectOn: boolean;
+  updateState: UpdateStateSnapshot;
+  prefsPersisted: boolean;
 };
 
 type UiPhase = "loading" | "setup" | "ready" | "busy" | "error";
@@ -331,6 +344,7 @@ export default function App() {
   const statusRequestRef = useRef<Promise<Status | null> | null>(null);
   const statusEpochRef = useRef(0);
   const statusErrorRef = useRef(false);
+  const statusJsonRef = useRef<string | null>(null);
   const splitTunnelRef = useRef<SplitTunnelConfig>(splitTunnel);
   splitTunnelRef.current = splitTunnel;
   const splitTunnelSaveSeqRef = useRef(0);
@@ -342,11 +356,15 @@ export default function App() {
   const deleteIconRef = useRef<DeleteIconHandle>(null);
   const cloudIconRef = useRef<CloudDownloadIconHandle>(null);
   const m = t(locale);
-  const updates = useAppUpdates({
-    busy,
-    locale,
-    protection: status?.protection ?? false,
-  });
+  const updates = useAppUpdates({ locale });
+  const hydrateUpdates = updates.hydrate;
+
+  const applyStatus = useCallback((next: Status | null) => {
+    const serialized = next ? JSON.stringify(next) : null;
+    if (statusJsonRef.current === serialized) return;
+    statusJsonRef.current = serialized;
+    setStatus(next);
+  }, []);
 
   const fail = (e: unknown) => {
     statusErrorRef.current = false;
@@ -488,7 +506,7 @@ export default function App() {
       try {
         const s = await invoke<Status>("get_status");
         if (statusEpochRef.current !== epoch) return null;
-        setStatus(s);
+        applyStatus(s);
         if (statusErrorRef.current) {
           statusErrorRef.current = false;
           setError(null);
@@ -502,7 +520,7 @@ export default function App() {
           const b = await invoke<BootstrapInfo>("probe_bootstrap");
           if (statusEpochRef.current !== epoch) return null;
           setBootstrap(b);
-          setStatus(null);
+          applyStatus(null);
           setPhase(requiresAdminSetup(b) ? "setup" : "ready");
         } else {
           statusErrorRef.current = true;
@@ -516,41 +534,43 @@ export default function App() {
     const clear = () => { statusRequestRef.current = null; };
     void request.then(clear, clear);
     return request;
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [bootRes, autostartRes, autoconnectRes] = await Promise.allSettled([
-        invoke<BootstrapInfo>("probe_bootstrap"),
-        invoke<boolean>("autostart_is_enabled"),
-        invoke<boolean>("autoconnect_is_enabled"),
-      ]);
-      if (cancelled) return;
-
-      if (autostartRes.status === "fulfilled") {
-        setAutostartOn(autostartRes.value);
+      try {
+        const snap = await invoke<InitialSnapshot>("get_initial_snapshot");
+        if (cancelled) return;
+        setAutostartOn(snap.autostartOn);
+        setAutoconnectOn(snap.autoconnectOn);
+        hydrateUpdates(snap.updateState, snap.prefsPersisted);
+        if (snap.cachedStatus) {
+          applyStatus(snap.cachedStatus);
+          setPhase("ready");
+        }
+      } catch {
+        /* browser preview or command unavailable */
       }
-      if (autoconnectRes.status === "fulfilled") {
-        setAutoconnectOn(autoconnectRes.value);
-      }
 
-      if (bootRes.status === "fulfilled") {
-        const b = bootRes.value;
+      try {
+        const b = await invoke<BootstrapInfo>("probe_bootstrap");
+        if (cancelled) return;
         setBootstrap(b);
         if (requiresAdminSetup(b)) {
           setPhase("setup");
         } else if (!b.pipe_ok) {
           // Demand-start service is installed but stopped; skip a doomed
           // get_status -> second probe_bootstrap roundtrip on cold launch.
-          setStatus(null);
+          applyStatus(null);
           setError(null);
           setPhase("ready");
         } else {
           await refreshStatus();
         }
-      } else {
-        setError(String(bootRes.reason));
+      } catch (reason) {
+        if (cancelled) return;
+        setError(String(reason));
         setPhase("error");
       }
 
@@ -561,7 +581,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshSplitTunnel, refreshStatus]);
+  }, [applyStatus, hydrateUpdates, refreshSplitTunnel, refreshStatus]);
 
   const statusSplitMode = status?.split_tunnel?.mode;
   const statusSplitCount = status?.split_tunnel?.app_count;
@@ -584,6 +604,10 @@ export default function App() {
   ]);
 
   useStatusPolling((phase === "ready" || phase === "error") && !busy, refreshStatus);
+  usePanelIdle(
+    panel === "home" && !busy && !quitOpen && !resetOpen &&
+    !updates.dialogOpen && !isUpdateBusyPhase(updates.phase),
+  );
 
   useEffect(() => {
     return () => {
@@ -629,7 +653,7 @@ export default function App() {
     const started = Date.now();
     try {
       const s = await invoke<Status>("set_protection", { enabled: next });
-      setStatus(s);
+      applyStatus(s);
       setPhase("ready");
       if (next) void refreshSplitTunnel();
     } catch (e) {
@@ -656,7 +680,7 @@ export default function App() {
     const started = Date.now();
     try {
       const s = await invoke<Status>("restart_protection");
-      setStatus(s);
+      applyStatus(s);
       setTestNote(null);
       setDiagNote(null);
       setPhase("ready");
@@ -785,7 +809,7 @@ export default function App() {
     const started = Date.now();
     try {
       const s = await invoke<Status>("revert_network");
-      setStatus(s);
+      applyStatus(s);
       setTestNote(null);
       setDiagNote(null);
       setPhase("ready");
@@ -1101,7 +1125,7 @@ export default function App() {
               open={updates.dialogOpen}
               phase={updates.phase}
               locale={locale}
-              version={updates.pending?.version ?? ""}
+              version={updates.version ?? ""}
               notes={updates.notes}
               downloadPct={updates.downloadPct}
               error={updates.dialogError}

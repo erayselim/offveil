@@ -131,6 +131,7 @@ fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
         return Err("quitting".into());
     }
     if let Ok(s) = core_ipc::status() {
+        crate::cache_status(Some(s.clone()));
         split_tunnel::sync_pending_in_dir(config_dir)?;
         if s.protection || s.state == "starting" {
             return Ok(());
@@ -142,6 +143,7 @@ fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
     }
     split_tunnel::sync_pending_in_dir(config_dir)?;
     if let Ok(s) = core_ipc::status() {
+        crate::cache_status(Some(s.clone()));
         if s.protection || s.state == "starting" {
             return Ok(());
         }
@@ -150,8 +152,15 @@ fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
         return Err("quitting".into());
     }
     match core_ipc::start() {
-        Ok(s) if s.protection || s.state == "starting" || s.state == "active" => Ok(()),
-        Ok(_) => Err("start returned without protection".into()),
+        Ok(s) => {
+            let ok = s.protection || s.state == "starting" || s.state == "active";
+            crate::cache_status(Some(s));
+            if ok {
+                Ok(())
+            } else {
+                Err("start returned without protection".into())
+            }
+        }
         Err(e) if e.contains("already_running") => Ok(()),
         Err(e) => Err(e),
     }

@@ -1,11 +1,172 @@
 //! Pick the update channel (stable, or beta for prerelease installs), discover
-//! Mac releases on that channel, then use Tauri's signed updater.
+//! Mac releases on that channel, then orchestrate Tauri's signed updater from
+//! Rust so checks and downloads survive idle WebView disposal.
+
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
-use tauri::{Manager, Webview};
-use tauri_plugin_updater::UpdaterExt;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+use crate::ui_prefs::UiPrefsStore;
+use crate::QUITTING;
 
 const REPO_DOWNLOADS: &str = "https://github.com/erayselim/offveil/releases/download/";
+
+/// Windows beta installs read this pointer instead of GitHub Latest. Every
+/// release, beta or stable, updates it, so beta installs also reach stable.
+const BETA_ENDPOINT: &str =
+    "https://github.com/erayselim/offveil/releases/download/updates-beta/latest-beta.json";
+
+const FLASH_DURATION: Duration = Duration::from_secs(5);
+const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(4);
+const AUTO_CHECK_COOLDOWN: Duration = Duration::from_secs(2 * 60 * 60);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    Available,
+    Downloading,
+    Ready,
+    Installing,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePrefs {
+    pub auto_check: bool,
+    pub auto_download: bool,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStateSnapshot {
+    pub phase: UpdatePhase,
+    pub version: Option<String>,
+    pub body: Option<String>,
+    pub download_pct: u8,
+    pub dialog_error: Option<String>,
+    pub prefs: UpdatePrefs,
+}
+
+struct UpdateInner {
+    phase: UpdatePhase,
+    pending: Option<Update>,
+    downloaded_bytes: Option<Vec<u8>>,
+    download_pct: u8,
+    dialog_error: Option<String>,
+    prefs: UpdatePrefs,
+    in_flight: bool,
+    user_waiting: bool,
+    install_after: bool,
+    auto_downloaded_ver: Option<String>,
+    last_auto_check_ok_at: Option<Instant>,
+    flash_gen: u64,
+}
+
+impl UpdateInner {
+    fn new(prefs: UpdatePrefs) -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            pending: None,
+            downloaded_bytes: None,
+            download_pct: 0,
+            dialog_error: None,
+            prefs,
+            in_flight: false,
+            user_waiting: false,
+            install_after: false,
+            auto_downloaded_ver: None,
+            last_auto_check_ok_at: None,
+            flash_gen: 0,
+        }
+    }
+
+    fn snapshot(&self) -> UpdateStateSnapshot {
+        UpdateStateSnapshot {
+            phase: self.phase,
+            version: self.pending.as_ref().map(|u| u.version.clone()),
+            body: self.pending.as_ref().and_then(|u| u.body.clone()),
+            download_pct: self.download_pct,
+            dialog_error: self.dialog_error.clone(),
+            prefs: self.prefs,
+        }
+    }
+}
+
+pub struct UpdateManager {
+    inner: Mutex<UpdateInner>,
+}
+
+impl UpdateManager {
+    pub fn new(prefs: UpdatePrefs) -> Self {
+        Self {
+            inner: Mutex::new(UpdateInner::new(prefs)),
+        }
+    }
+
+    pub fn snapshot(&self) -> UpdateStateSnapshot {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot()
+    }
+
+    pub fn is_installing(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phase == UpdatePhase::Installing
+    }
+
+    fn emit_snapshot(app: &AppHandle, snapshot: &UpdateStateSnapshot) {
+        let _ = app.emit("update-state", snapshot);
+    }
+
+    fn schedule_flash_clear(app: AppHandle, gen: u64, kind: UpdatePhase) {
+        tauri::async_runtime::spawn(async move {
+            tokio_sleep(FLASH_DURATION).await;
+            let mgr = app.state::<UpdateManager>();
+            let snapshot = {
+                let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.flash_gen == gen && guard.phase == kind {
+                    guard.phase = UpdatePhase::Idle;
+                    Some(guard.snapshot())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snapshot {
+                Self::emit_snapshot(&app, &snap);
+            }
+        });
+    }
+}
+
+async fn tokio_sleep(duration: Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(duration);
+    })
+    .await;
+}
+
+/// An unpublished feed is allowed; network failures must be shown as failures.
+fn is_no_newer_release(err: &str) -> bool {
+    let s = err.to_ascii_lowercase();
+    if s.contains("mac update discovery:") || s.contains("mac release json:") {
+        return false;
+    }
+    s.contains("404") || s.contains("no release")
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -20,11 +181,6 @@ struct Asset {
     browser_download_url: String,
     state: String,
 }
-
-/// Windows beta installs read this pointer instead of GitHub Latest. Every
-/// release, beta or stable, updates it, so beta installs also reach stable.
-const BETA_ENDPOINT: &str =
-    "https://github.com/erayselim/offveil/releases/download/updates-beta/latest-beta.json";
 
 /// A prerelease install follows the beta channel; a stable install never
 /// sees prereleases. There is no setting: installing a beta opts in.
@@ -126,29 +282,17 @@ async fn mac_manifest(
     Ok(newest_manifest(&releases, current))
 }
 
-// Same public resource contract as the updater plugin's JS Update constructor.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Metadata {
-    rid: tauri::ResourceId,
-    current_version: String,
-    version: String,
-    body: Option<String>,
-    raw_json: serde_json::Value,
-}
-
-#[tauri::command]
-pub async fn check_app_update(webview: Webview) -> Result<Option<Metadata>, String> {
-    let mut builder = webview.updater_builder().timeout(Duration::from_secs(20));
+async fn discover_update(app: &AppHandle) -> Result<Option<Update>, String> {
+    let mut builder = app.updater_builder().timeout(Duration::from_secs(20));
     let mut expected_version = None;
     if cfg!(target_os = "macos") {
-        let current = &webview.app_handle().package_info().version;
+        let current = &app.package_info().version;
         let Some((version, url)) = mac_manifest(current).await? else {
             return Ok(None);
         };
         expected_version = Some(version.to_string());
         builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
-    } else if beta_channel(&webview.app_handle().package_info().version) {
+    } else if beta_channel(&app.package_info().version) {
         let url = reqwest::Url::parse(BETA_ENDPOINT).map_err(|e| e.to_string())?;
         builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
     }
@@ -167,23 +311,416 @@ pub async fn check_app_update(webview: Webview) -> Result<Option<Metadata>, Stri
     {
         return Err("Mac release tag and update manifest versions differ".into());
     }
-    let metadata = Metadata {
-        current_version: update.current_version.clone(),
-        version: update.version.clone(),
-        body: update.body.clone(),
-        raw_json: update.raw_json.clone(),
-        rid: webview.resources_table().add(update),
+    Ok(Some(update))
+}
+
+pub fn spawn_startup_check(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio_sleep(STARTUP_CHECK_DELAY).await;
+        if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let auto_check = {
+            let mgr = handle.state::<UpdateManager>();
+            mgr.snapshot().prefs.auto_check
+        };
+        if auto_check {
+            trigger_check(handle, true);
+        }
+    });
+}
+
+pub fn trigger_silent_check_if_enabled(app: &AppHandle) {
+    let auto_check = {
+        let mgr = app.state::<UpdateManager>();
+        mgr.snapshot().prefs.auto_check
     };
-    Ok(Some(metadata))
+    if auto_check {
+        trigger_check(app.clone(), true);
+    }
+}
+
+pub fn trigger_check(app: AppHandle, silent: bool) {
+    let should_spawn = {
+        let mgr = app.state::<UpdateManager>();
+        let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.phase {
+            UpdatePhase::Downloading
+            | UpdatePhase::Installing
+            | UpdatePhase::Available
+            | UpdatePhase::Ready => return,
+            _ => {}
+        }
+        if silent {
+            if let Some(last) = guard.last_auto_check_ok_at {
+                if last.elapsed() < AUTO_CHECK_COOLDOWN {
+                    return;
+                }
+            }
+        }
+        if guard.in_flight {
+            if !silent {
+                guard.user_waiting = true;
+                guard.flash_gen += 1;
+                guard.phase = UpdatePhase::Checking;
+                let snap = guard.snapshot();
+                drop(guard);
+                UpdateManager::emit_snapshot(&app, &snap);
+            }
+            return;
+        }
+        guard.in_flight = true;
+        guard.dialog_error = None;
+        if !silent {
+            guard.user_waiting = true;
+            guard.flash_gen += 1;
+            guard.phase = UpdatePhase::Checking;
+            let snap = guard.snapshot();
+            drop(guard);
+            UpdateManager::emit_snapshot(&app, &snap);
+        }
+        true
+    };
+
+    if !should_spawn {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let result = discover_update(&app).await;
+        let (snap, flash, auto_download) = {
+            let mgr = app.state::<UpdateManager>();
+            let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight = false;
+            let show_result = guard.user_waiting;
+            guard.user_waiting = false;
+
+            match result {
+                Ok(Some(update)) => {
+                    guard.last_auto_check_ok_at = Some(Instant::now());
+                    let ver = update.version.clone();
+                    guard.pending = Some(update);
+                    guard.downloaded_bytes = None;
+                    guard.download_pct = 0;
+                    guard.auto_downloaded_ver = None;
+                    guard.phase = UpdatePhase::Available;
+                    let should_auto_download = guard.prefs.auto_download
+                        && guard.auto_downloaded_ver.as_deref() != Some(ver.as_str());
+                    if should_auto_download {
+                        guard.auto_downloaded_ver = Some(ver);
+                    }
+                    (guard.snapshot(), None, should_auto_download)
+                }
+                Ok(None) => {
+                    guard.last_auto_check_ok_at = Some(Instant::now());
+                    guard.pending = None;
+                    guard.downloaded_bytes = None;
+                    if show_result {
+                        guard.flash_gen += 1;
+                        let gen = guard.flash_gen;
+                        guard.phase = UpdatePhase::UpToDate;
+                        (guard.snapshot(), Some((gen, UpdatePhase::UpToDate)), false)
+                    } else {
+                        guard.phase = UpdatePhase::Idle;
+                        (guard.snapshot(), None, false)
+                    }
+                }
+                Err(err) => {
+                    guard.pending = None;
+                    guard.downloaded_bytes = None;
+                    if is_no_newer_release(&err) {
+                        guard.last_auto_check_ok_at = Some(Instant::now());
+                        if show_result {
+                            guard.flash_gen += 1;
+                            let gen = guard.flash_gen;
+                            guard.phase = UpdatePhase::UpToDate;
+                            (guard.snapshot(), Some((gen, UpdatePhase::UpToDate)), false)
+                        } else {
+                            guard.phase = UpdatePhase::Idle;
+                            (guard.snapshot(), None, false)
+                        }
+                    } else if show_result {
+                        guard.flash_gen += 1;
+                        let gen = guard.flash_gen;
+                        guard.phase = UpdatePhase::Failed;
+                        (guard.snapshot(), Some((gen, UpdatePhase::Failed)), false)
+                    } else {
+                        guard.phase = UpdatePhase::Idle;
+                        (guard.snapshot(), None, false)
+                    }
+                }
+            }
+        };
+
+        UpdateManager::emit_snapshot(&app, &snap);
+        if let Some((gen, kind)) = flash {
+            UpdateManager::schedule_flash_clear(app.clone(), gen, kind);
+        }
+        if auto_download {
+            trigger_download(app, false);
+        }
+    });
+}
+
+pub fn trigger_download(app: AppHandle, install_after: bool) {
+    let update = {
+        let mgr = app.state::<UpdateManager>();
+        let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pending) = guard.pending.clone() else {
+            return;
+        };
+        match guard.phase {
+            UpdatePhase::Installing => return,
+            UpdatePhase::Downloading => {
+                if install_after {
+                    guard.install_after = true;
+                }
+                return;
+            }
+            UpdatePhase::Ready => {
+                drop(guard);
+                if install_after {
+                    trigger_install(app);
+                }
+                return;
+            }
+            _ => {}
+        }
+        guard.install_after = install_after;
+        guard.dialog_error = None;
+        guard.download_pct = 0;
+        guard.downloaded_bytes = None;
+        guard.phase = UpdatePhase::Downloading;
+        let snap = guard.snapshot();
+        drop(guard);
+        UpdateManager::emit_snapshot(&app, &snap);
+        pending
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
+        let app_for_progress = app.clone();
+        let download_res = update
+            .download(
+                |chunk_len, content_len| {
+                    downloaded = downloaded.saturating_add(chunk_len as u64);
+                    if let Some(total) = content_len.filter(|t| *t > 0) {
+                        let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let mgr = app_for_progress.state::<UpdateManager>();
+                            let snap = {
+                                let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.download_pct = pct;
+                                guard.snapshot()
+                            };
+                            UpdateManager::emit_snapshot(&app_for_progress, &snap);
+                        }
+                    }
+                },
+                || {},
+            )
+            .await;
+
+        let (snap, should_install) = {
+            let mgr = app.state::<UpdateManager>();
+            let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match download_res {
+                Ok(bytes) => {
+                    guard.downloaded_bytes = Some(bytes);
+                    guard.download_pct = 100;
+                    guard.phase = UpdatePhase::Ready;
+                    let install_now = guard.install_after;
+                    (guard.snapshot(), install_now)
+                }
+                Err(err) => {
+                    guard.dialog_error = Some(err.to_string());
+                    guard.download_pct = 0;
+                    guard.downloaded_bytes = None;
+                    guard.phase = UpdatePhase::Available;
+                    (guard.snapshot(), false)
+                }
+            }
+        };
+
+        UpdateManager::emit_snapshot(&app, &snap);
+        if should_install {
+            trigger_install(app);
+        }
+    });
+}
+
+pub fn trigger_install(app: AppHandle) {
+    let (update, bytes) = {
+        let mgr = app.state::<UpdateManager>();
+        let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.phase == UpdatePhase::Installing {
+            return;
+        }
+        let Some(update) = guard.pending.clone() else {
+            return;
+        };
+        let Some(bytes) = guard.downloaded_bytes.take() else {
+            return;
+        };
+        guard.dialog_error = None;
+        guard.phase = UpdatePhase::Installing;
+        let snap = guard.snapshot();
+        drop(guard);
+        UpdateManager::emit_snapshot(&app, &snap);
+        (update, bytes)
+    };
+
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = crate::prepare_update_for_install().await {
+            crate::cancel_update_after_error();
+            let mgr = app.state::<UpdateManager>();
+            let snap = {
+                let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.downloaded_bytes = Some(bytes);
+                guard.dialog_error = Some(err);
+                guard.phase = UpdatePhase::Ready;
+                guard.snapshot()
+            };
+            UpdateManager::emit_snapshot(&app, &snap);
+            return;
+        }
+
+        let install_res = tauri::async_runtime::spawn_blocking(move || {
+            let res = update.install(&bytes).map_err(|e| e.to_string());
+            (res, bytes)
+        })
+        .await;
+
+        match install_res {
+            Ok((Ok(()), _)) => {
+                crate::finish_update_after_install(&app);
+            }
+            Ok((Err(err), bytes)) => {
+                crate::cancel_update_after_error();
+                let mgr = app.state::<UpdateManager>();
+                let snap = {
+                    let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.downloaded_bytes = Some(bytes);
+                    guard.dialog_error = Some(err);
+                    guard.phase = UpdatePhase::Ready;
+                    guard.snapshot()
+                };
+                UpdateManager::emit_snapshot(&app, &snap);
+            }
+            Err(join_err) => {
+                crate::cancel_update_after_error();
+                let mgr = app.state::<UpdateManager>();
+                let snap = {
+                    let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.dialog_error = Some(format!("install task: {join_err}"));
+                    guard.phase = UpdatePhase::Available;
+                    guard.snapshot()
+                };
+                UpdateManager::emit_snapshot(&app, &snap);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn update_get_state(mgr: State<'_, UpdateManager>) -> UpdateStateSnapshot {
+    mgr.snapshot()
+}
+
+#[tauri::command]
+pub fn update_check(app: AppHandle, silent: bool) {
+    trigger_check(app, silent);
+}
+
+#[tauri::command]
+pub fn update_start_download(app: AppHandle, install_after: bool) {
+    trigger_download(app, install_after);
+}
+
+#[tauri::command]
+pub fn update_install(app: AppHandle) {
+    trigger_install(app);
+}
+
+#[tauri::command]
+pub fn update_cancel_install_after(mgr: State<'_, UpdateManager>) {
+    let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.phase == UpdatePhase::Downloading {
+        guard.install_after = false;
+    }
+}
+
+#[tauri::command]
+pub fn update_set_prefs(app: AppHandle, prefs: UpdatePrefs) -> UpdateStateSnapshot {
+    let store = app.state::<UiPrefsStore>();
+    store.update(&app, |p| {
+        p.auto_check_updates = prefs.auto_check;
+        p.auto_download_updates = prefs.auto_download;
+    });
+
+    let (snap, should_check, should_download) = {
+        let mgr = app.state::<UpdateManager>();
+        let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prefs = prefs;
+        let should_check = prefs.auto_check && guard.phase == UpdatePhase::Idle;
+        let should_download = if prefs.auto_download && guard.phase == UpdatePhase::Available {
+            if let Some(ref pending) = guard.pending {
+                if guard.auto_downloaded_ver.as_deref() != Some(pending.version.as_str()) {
+                    guard.auto_downloaded_ver = Some(pending.version.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (guard.snapshot(), should_check, should_download)
+    };
+
+    UpdateManager::emit_snapshot(&app, &snap);
+    if should_download {
+        trigger_download(app, false);
+    } else if should_check {
+        trigger_check(app, true);
+    }
+    snap
+}
+
+/// Migrate existing `localStorage` update preferences on first launch after
+/// upgrading to Rust-persisted prefs; once persisted, Rust is authoritative.
+#[tauri::command]
+pub fn update_sync_prefs(app: AppHandle, prefs: UpdatePrefs) -> UpdateStateSnapshot {
+    let store = app.state::<UiPrefsStore>();
+    if store.has_persisted_file(&app) {
+        return app.state::<UpdateManager>().snapshot();
+    }
+    update_set_prefs(app, prefs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn discovery_can_initialize_tls_before_the_updater() {
         release_client().unwrap();
     }
+
+    #[test]
+    fn no_newer_release_matches_unpublished_feed_only() {
+        assert!(is_no_newer_release("status 404 Not Found"));
+        assert!(is_no_newer_release("No release found"));
+        assert!(!is_no_newer_release("Mac update discovery: 404"));
+        assert!(!is_no_newer_release("Mac release JSON: 404"));
+        assert!(!is_no_newer_release("dns error: failed to lookup"));
+    }
+
     fn release(tag: &str, draft: bool, has_mac: bool) -> Release {
         let manifest = if tag.contains('-') {
             "latest-mac-beta.json"
@@ -216,6 +753,7 @@ mod tests {
             },
         }
     }
+
     #[test]
     fn finds_numeric_prerelease_order_ignoring_windows_and_drafts() {
         let releases = vec![
@@ -228,6 +766,7 @@ mod tests {
             newest_manifest(&releases, &semver::Version::parse("1.0.0-mac.8").unwrap()).unwrap();
         assert_eq!(result.0.to_string(), "1.0.0-mac.10");
     }
+
     #[test]
     fn stable_beats_prerelease_and_never_downgrades() {
         let releases = vec![
@@ -269,6 +808,7 @@ mod tests {
         assert!(semver::Version::parse("1.0.4-beta.5").unwrap() > current);
         assert!(semver::Version::parse("1.0.4").unwrap() > current);
     }
+
     #[test]
     fn rejects_manifest_outside_this_release() {
         let mut release = release("v1.0.1", false, true);
