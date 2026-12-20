@@ -30,6 +30,7 @@ const (
 
 var patches = []string{
 	"singbox-tlsfragment-hrr.patch",
+	"singbox-split-apps.patch",
 }
 
 func main() {

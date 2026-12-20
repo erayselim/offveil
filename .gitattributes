@@ -3,5 +3,5 @@ ruleset/*.json text eol=lf
 offveil-core/internal/ruleset/bundled/*.json text eol=lf
 ruleset/*.sig binary
 
-# Unified patches contain single-space context lines and must retain LF endings.
-offveil-core/patches/*.patch text eol=lf whitespace=-blank-at-eol
+# Unified diffs prefix context with a space, including blank and tab-indented lines.
+offveil-core/patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

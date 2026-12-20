@@ -54,6 +54,8 @@ git apply --check "${ROOT}/patches/byedpi-darwin-timeout.patch"
 git apply "${ROOT}/patches/byedpi-darwin-timeout.patch"
 git apply --check "${ROOT}/patches/byedpi-hrr-clienthello.patch"
 git apply "${ROOT}/patches/byedpi-hrr-clienthello.patch"
+git apply --check "${ROOT}/patches/byedpi-restore-timeout.patch"
+git apply "${ROOT}/patches/byedpi-restore-timeout.patch"
 
 make
 if [[ ! -f ./ciadpi ]]; then

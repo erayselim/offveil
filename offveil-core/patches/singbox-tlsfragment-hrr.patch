@@ -98,7 +98,7 @@ index 040663b..0160b38 100644
 +	splits := strings.Split(serverName.ServerName, ".")
 +	currentIndex := serverName.Index
 +	if publicSuffix := publicsuffix.List.PublicSuffix(serverName.ServerName); publicSuffix != "" {
-+		splits = splits[:len(splits)-strings.Count(serverName.ServerName, ".")]
++		splits = splits[:max(1, len(splits)-strings.Count(publicSuffix, ".")-1)]
 +	}
 +	if len(splits) > 1 && splits[0] == "..." {
 +		currentIndex += len(splits[0]) + 1
