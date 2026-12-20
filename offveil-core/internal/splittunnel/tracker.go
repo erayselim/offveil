@@ -2,6 +2,7 @@ package splittunnel
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path"
 	"regexp"
@@ -33,7 +34,9 @@ type TrackerOptions struct {
 	PollInterval time.Duration
 	Debounce     time.Duration
 	Scanner      ProcessScanner
-	OnChange     func(cfg Config, dynamicPaths []string)
+	Confirm      func(context.Context) error
+	// OnChange runs in write order after confirmation. It must not re-enter the tracker.
+	OnChange func(cfg Config, dynamicPaths []string)
 
 	// platform overrides hostPlatform in cross-platform unit tests.
 	platform *targetPlatform
@@ -53,6 +56,7 @@ type Tracker struct {
 	pollInterval time.Duration
 	debounce     time.Duration
 	scanner      ProcessScanner
+	confirm      func(context.Context) error
 	onChange     func(cfg Config, dynamicPaths []string)
 	plat         targetPlatform
 	bundleLookup darwinBundleLookup
@@ -116,6 +120,7 @@ func NewTracker(opts TrackerOptions) (*Tracker, error) {
 		pollInterval:    poll,
 		debounce:        debounce,
 		scanner:         scanner,
+		confirm:         opts.Confirm,
 		onChange:        opts.OnChange,
 		plat:            plat,
 		bundleLookup:    lookup,
@@ -192,29 +197,41 @@ func (t *Tracker) UpdateConfig(ctx context.Context, cfg Config) ([]string, error
 
 	var procs []ProcessInfo
 	if norm.Mode != ModeAll && len(norm.Apps) > 0 && t.scanner != nil {
-		if snap, scanErr := t.scanner(ctx); scanErr == nil {
-			procs = snap
+		snap, scanErr := t.scanner(ctx)
+		if scanErr != nil {
+			return nil, scanErr
 		}
+		procs = snap
 	}
 
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	t.mu.Lock()
+	oldCfg, oldPaths := t.cfg, t.lastWritten
+	t.mu.Unlock()
+	// Evaluate on a temporary snapshot so a failed update cannot change
+	// the running tracker or suppress the next retry.
+	next := &Tracker{cfg: norm, staticRegexes: staticRes, configBundleIDs: bundleIDs, bundleIDCache: make(map[string]string), plat: t.plat, bundleLookup: t.bundleLookup}
+	dyn := next.evaluateSnapshotLocked(procs)
+	if err := t.writeRuleSet(ctx, norm, dyn); err != nil {
+		return nil, errors.Join(err, t.writeRuleSet(ctx, oldCfg, oldPaths))
+	}
 	t.mu.Lock()
 	t.cfg = norm
 	t.configGen++
 	t.staticRegexes = staticRes
 	t.configBundleIDs = bundleIDs
-	t.bundleIDCache = make(map[string]string)
-	t.trackedPIDs = make(map[uint32]trackedPID)
+	t.bundleIDCache = next.bundleIDCache
+	t.trackedPIDs = next.trackedPIDs
 	t.lastSnapshot = append([]ProcessInfo(nil), procs...)
 	t.lastSnapshotValid = len(procs) > 0
-	dyn := t.evaluateSnapshotLocked(procs)
 	t.dynamicPaths = dyn
 	t.lastWritten = append([]string(nil), dyn...)
 	t.mu.Unlock()
 
-	if t.ruleSetPath != "" {
-		if err := t.writeRuleSet(norm, dyn); err != nil {
-			return nil, err
-		}
+	// Keep confirmation and connection reconciliation in file-write order.
+	if t.onChange != nil {
+		t.onChange(norm.Clone(), append([]string(nil), dyn...))
 	}
 	return append([]string(nil), dyn...), nil
 }
@@ -307,21 +324,25 @@ func (t *Tracker) loop(ctx context.Context, done chan struct{}) {
 	defer stopDebounce()
 
 	flush := func(paths []string, gen uint64) {
+		t.writeMu.Lock()
+		defer t.writeMu.Unlock()
 		t.mu.Lock()
 		if t.configGen != gen || slices.Equal(paths, t.lastWritten) {
 			t.mu.Unlock()
 			return
 		}
 		cfg := t.cfg.Clone()
+		t.mu.Unlock()
+		if err := t.writeRuleSet(ctx, cfg, paths); err != nil {
+			if ctx.Err() == nil {
+				err = errors.Join(err, t.writeRuleSet(ctx, cfg, t.lastWrittenCopy()))
+			}
+			slog.Warn("splittunnel tracker: apply ruleset", "err", err)
+			return
+		}
+		t.mu.Lock()
 		t.lastWritten = append([]string(nil), paths...)
 		t.mu.Unlock()
-
-		if t.ruleSetPath != "" {
-			if err := t.writeRuleSet(cfg, paths); err != nil {
-				slog.Warn("splittunnel tracker: write ruleset", "err", err)
-				return
-			}
-		}
 		if t.onChange != nil {
 			t.onChange(cfg, append([]string(nil), paths...))
 		}
@@ -389,14 +410,21 @@ func (t *Tracker) lastWrittenCopy() []string {
 	return append([]string(nil), t.lastWritten...)
 }
 
-func (t *Tracker) writeRuleSet(cfg Config, dynamicPaths []string) error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
+func (t *Tracker) writeRuleSet(ctx context.Context, cfg Config, dynamicPaths []string) error {
+	if t.ruleSetPath == "" {
+		return nil
+	}
 	data, err := compileRuleSetWithLookup(cfg, dynamicPaths, t.plat, t.bundleLookup)
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(t.ruleSetPath, data, 0o644)
+	if err := writeFileAtomic(t.ruleSetPath, data, 0o644); err != nil {
+		return err
+	}
+	if t.confirm != nil {
+		return t.confirm(ctx)
+	}
+	return nil
 }
 
 func (t *Tracker) evaluateSnapshotLocked(procs []ProcessInfo) []string {

@@ -49,7 +49,7 @@ func newPlatformScanner() ProcessScanner {
 			if pid != 0 && pid != 4 {
 				exeName := windows.UTF16ToString(entry.ExeFile[:])
 				var fullPath string
-				if prev, ok := cache[pid]; ok && prev.ppid == ppid && strings.EqualFold(prev.exeName, exeName) {
+				if prev, ok := cache[pid]; ok && prev.path != "" && prev.ppid == ppid && strings.EqualFold(prev.exeName, exeName) {
 					fullPath = prev.path
 				} else {
 					fullPath = queryWindowsProcessPath(pid)

@@ -210,6 +210,9 @@ func TestClashControlSyncSplitConnections(t *testing.T) {
 						"chains":   []string{"direct"},
 						"rule":     "rule_set=split-apps => route(direct)",
 					},
+					// A selected app may legitimately use a direct exclusion or UDP.
+					{"id": "excluded", "metadata": map[string]any{"type": "tun/tun-in", "processPath": "/Applications/Tunnel.app/Contents/MacOS/Tunnel"}, "chains": []string{"direct"}, "rule": "domain_suffix=example.com => route(direct)"},
+					{"id": "direct-udp", "metadata": map[string]any{"type": "tun/tun-in", "processPath": "/Applications/Tunnel.app/Contents/MacOS/Tunnel"}, "chains": []string{"direct"}, "rule": "final"},
 					// Should stay: tun-in private IP direct connection.
 					{
 						"id":       "conn-private-ip",
@@ -251,8 +254,12 @@ func TestClashControlSyncSplitConnections(t *testing.T) {
 	}
 	sess := &selectiveSession{cfg: Config{clash: ctrl}}
 
+	stats, err := sess.SplitStats(context.Background(), func(path string) bool { return strings.Contains(path, "Bypass.app") })
+	if err != nil || stats.Active != 7 || stats.Matched != 2 || stats.Unresolved != 1 || stats.MatchedBypassed != 1 {
+		t.Fatalf("counts=%+v err=%v", stats, err)
+	}
 	var seenPaths []string
-	err := sess.SyncSplitConnections(context.Background(), func(procPath string) bool {
+	err = sess.SyncSplitConnections(context.Background(), func(procPath string) bool {
 		seenPaths = append(seenPaths, procPath)
 		return strings.HasPrefix(procPath, "/Applications/Bypass.app/")
 	})
@@ -278,18 +285,18 @@ func TestClashControlSyncSplitConnections(t *testing.T) {
 		}
 	}
 
-	// Verify closeAllConnections fallback when GET /connections fails.
+	// A control failure must never terminate unrelated traffic.
 	mu.Lock()
 	failList = true
 	mu.Unlock()
-	if err := sess.SyncSplitConnections(context.Background(), func(string) bool { return false }); err != nil {
-		t.Fatalf("expected fallback closeAllConnections to succeed, got %v", err)
+	if err := sess.SyncSplitConnections(context.Background(), func(string) bool { return false }); err == nil {
+		t.Fatal("expected list failure")
 	}
 	mu.Lock()
 	gotAll = closedAllCount
 	mu.Unlock()
-	if gotAll != 1 {
-		t.Fatalf("expected 1 closeAll fallback call, got %d", gotAll)
+	if gotAll != 0 {
+		t.Fatalf("unexpected global disconnects: %d", gotAll)
 	}
 }
 
@@ -534,6 +541,19 @@ func TestNativeSplitTunnelLocalRuleSetHotReload(t *testing.T) {
 	sel := selSess.(SelectiveSession)
 	if sel.TunnelAvailable() {
 		t.Fatal("local-only split gateway must not report remote tunnel available")
+	}
+	live := sel.(interface{ ReloadSplitRules(context.Context) error })
+	if err := os.WriteFile(rsLocal, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.ReloadSplitRules(context.Background()); err == nil {
+		t.Fatal("gateway accepted invalid rules")
+	}
+	if err := splittunnel.WriteRuleSetFile(rsLocal, splittunnel.Config{Mode: splittunnel.ModeInclusive, Apps: []splittunnel.AppEntry{{Path: exePath}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.ReloadSplitRules(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if err := sel.SyncSplitConnections(context.Background(), func(string) bool { return false }); err != nil {
 		t.Fatalf("SyncSplitConnections on local-only split gateway failed: %v", err)

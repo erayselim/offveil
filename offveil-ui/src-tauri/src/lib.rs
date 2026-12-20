@@ -158,7 +158,7 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
         }
         if enabled {
             service::start_installed()?;
-            split_tunnel::sync_pending_in_dir(&config_dir);
+            split_tunnel::sync_pending_in_dir(&config_dir)?;
             core_ipc::start()
         } else {
             autoconnect::cancel_pending();
@@ -195,7 +195,7 @@ async fn restart_protection(app: AppHandle) -> Result<Status, String> {
             return Err("Uygulama kapanıyor".into());
         }
         service::start_installed()?;
-        split_tunnel::sync_pending_in_dir(&config_dir);
+        split_tunnel::sync_pending_in_dir(&config_dir)?;
         core_ipc::restart()
     })
     .await;

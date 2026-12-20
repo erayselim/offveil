@@ -42,14 +42,20 @@ func (e *Engine) splitTunnelSummaryLocked() splittunnel.Summary {
 	return splittunnel.DefaultConfig().Summary()
 }
 
-func (e *Engine) splitRuleSetPathLocked() string {
-	if e.splitStore != nil && e.splitStore.Path() != "" {
-		return filepath.Join(filepath.Dir(e.splitStore.Path()), "split-apps.json")
+func (e *Engine) splitRuleSetPathLocked(mode splittunnel.Mode) string {
+	// Stage opposite modes separately so a live watcher can never load a
+	// replacement list with the old rule's inverted meaning.
+	name := "split-apps.json"
+	if mode == splittunnel.ModeExclusive {
+		name = "split-excluded.json"
 	}
-	return filepath.Join(appdir.Root(), "split-apps.json")
+	if e.splitStore != nil && e.splitStore.Path() != "" {
+		return filepath.Join(filepath.Dir(e.splitStore.Path()), name)
+	}
+	return filepath.Join(appdir.Root(), name)
 }
 
-// prepareSplitTunnelConfigLocked writes split-apps.json when split tunneling
+// prepareSplitTunnelConfigLocked writes the local rule set when split tunneling
 // is active and populates tunCfg accordingly. Caller holds e.mu.
 func (e *Engine) prepareSplitTunnelConfigLocked(tunCfg *tunnel.Config) (splittunnel.Config, string, error) {
 	cfg := e.splitTunnelConfigLocked()
@@ -58,7 +64,7 @@ func (e *Engine) prepareSplitTunnelConfigLocked(tunCfg *tunnel.Config) (splittun
 		tunCfg.SplitRuleSetPath = ""
 		return cfg, "", nil
 	}
-	ruleSetPath := e.splitRuleSetPathLocked()
+	ruleSetPath := e.splitRuleSetPathLocked(cfg.Mode)
 	if err := splittunnel.WriteRuleSetFile(ruleSetPath, cfg, nil); err != nil {
 		return splittunnel.Config{}, "", err
 	}
@@ -74,7 +80,10 @@ func (e *Engine) syncSplitTrackerForTunnelLocked(tunCfg tunnel.Config) {
 	}
 	cfg := e.splitTunnelConfigLocked()
 	if string(cfg.Mode) != tunCfg.SplitTunnelMode {
-		cfg.Mode = splittunnel.Mode(tunCfg.SplitTunnelMode)
+		// A failed mode change is restoring the previous gateway. Its caller
+		// will restart tracking with the previous list after rollback.
+		e.stopSplitTrackerLocked()
+		return
 	}
 	e.syncSplitTrackerLocked(cfg, tunCfg.SplitRuleSetPath)
 }
@@ -84,13 +93,30 @@ func (e *Engine) syncSplitTrackerLocked(cfg splittunnel.Config, ruleSetPath stri
 	if cfg.Mode == "" || cfg.Mode == splittunnel.ModeAll || ruleSetPath == "" {
 		return
 	}
-	generation := e.sessionGeneration
+	ctx := e.sessionContextLocked()
+	selective, _ := e.tun.(tunnel.SelectiveSession)
+	var confirm func(context.Context) error
+	if live, ok := e.tun.(interface{ ReloadSplitRules(context.Context) error }); ok {
+		confirm = live.ReloadSplitRules
+	}
 	tracker, err := splittunnel.NewTracker(splittunnel.TrackerOptions{
 		RuleSetPath: ruleSetPath,
 		Config:      cfg,
 		Scanner:     e.splitScanner,
+		Confirm:     confirm,
 		OnChange: func(updated splittunnel.Config, dynamicPaths []string) {
-			go e.onSplitTrackerChange(generation, updated, dynamicPaths)
+			if selective == nil {
+				return
+			}
+			matcher, err := splittunnel.CompileMatcher(updated, dynamicPaths)
+			if err != nil {
+				return
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, splitSyncTimeout)
+			defer cancel()
+			if err := selective.SyncSplitConnections(syncCtx, matcher.ShouldBypass); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("engine: sync split connections", "err", err)
+			}
 		},
 	})
 	if err != nil {
@@ -109,29 +135,6 @@ func (e *Engine) stopSplitTrackerLocked() {
 	}
 }
 
-func (e *Engine) onSplitTrackerChange(generation uint64, cfg splittunnel.Config, dynamicPaths []string) {
-	matcher, err := splittunnel.CompileMatcher(cfg, dynamicPaths)
-	if err != nil {
-		return
-	}
-	e.mu.Lock()
-	if !e.currentSessionLocked(generation) || e.layer != layerSelective || e.tun == nil {
-		e.mu.Unlock()
-		return
-	}
-	selective, ok := e.tun.(tunnel.SelectiveSession)
-	ctx := e.sessionContextLocked()
-	e.mu.Unlock()
-	if !ok {
-		return
-	}
-	syncCtx, cancel := context.WithTimeout(ctx, splitSyncTimeout)
-	defer cancel()
-	if err := selective.SyncSplitConnections(syncCtx, matcher.ShouldBypass); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Warn("engine: sync split connections after tracker update", "err", err)
-	}
-}
-
 // SplitTunnel returns the current persisted per-app split-tunnel configuration.
 func (e *Engine) SplitTunnel() splittunnel.Config {
 	e.mu.Lock()
@@ -142,7 +145,7 @@ func (e *Engine) SplitTunnel() splittunnel.Config {
 // SetSplitTunnel validates, persists, and applies cfg.
 // When protection is stopped or DNS-only, cfg is saved for the next session.
 // When the selective gateway is active, mode transitions rebuild the gateway
-// cleanly while same-mode app list updates hot-reload split-apps.json and sync
+// cleanly while same-mode app list updates hot-reload the rule set and sync
 // open connections without tearing down the TUN adapter.
 func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, error) {
 	e.mu.Lock()
@@ -162,6 +165,12 @@ func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, err
 		return splittunnel.Config{}, err
 	}
 	nextCfg := store.Get()
+	rollback := func(cause error) (splittunnel.Config, error) {
+		err := errors.Join(cause, store.Set(prevCfg))
+		e.publishOperationLocked("")
+		e.mu.Unlock()
+		return prevCfg, err
+	}
 
 	if !e.protection || e.layer != layerSelective || e.tun == nil || e.tunnelConfig == nil {
 		e.publishOperationLocked("")
@@ -175,29 +184,27 @@ func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, err
 	}
 
 	if activeMode != nextCfg.Mode {
+		e.stopSplitTrackerLocked()
 		nextTunCfg := *e.tunnelConfig
 		nextTunCfg.GroupPaths = e.groupPathsLocked()
 		if nextCfg.Mode == splittunnel.ModeAll {
 			nextTunCfg.SplitTunnelMode = ""
 			nextTunCfg.SplitRuleSetPath = ""
 		} else {
-			ruleSetPath := e.splitRuleSetPathLocked()
+			ruleSetPath := e.splitRuleSetPathLocked(nextCfg.Mode)
 			if err := splittunnel.WriteRuleSetFile(ruleSetPath, nextCfg, nil); err != nil {
-				e.mu.Unlock()
-				return nextCfg, err
+				e.syncSplitTrackerLocked(prevCfg, e.tunnelConfig.SplitRuleSetPath)
+				return rollback(err)
 			}
 			nextTunCfg.SplitTunnelMode = string(nextCfg.Mode)
 			nextTunCfg.SplitRuleSetPath = ruleSetPath
 		}
 		rebuilt := e.rebuildGatewayLocked(nextTunCfg)
 		if !rebuilt {
-			if prevCfg.Mode != splittunnel.ModeAll && e.tunnelConfig != nil && e.tunnelConfig.SplitRuleSetPath != "" {
-				_ = splittunnel.WriteRuleSetFile(e.tunnelConfig.SplitRuleSetPath, prevCfg, nil)
+			if e.tun != nil && e.tunnelConfig != nil {
 				e.syncSplitTrackerLocked(prevCfg, e.tunnelConfig.SplitRuleSetPath)
 			}
-			e.publishOperationLocked("")
-			e.mu.Unlock()
-			return nextCfg, fmt.Errorf("gateway rebuild failed")
+			return rollback(fmt.Errorf("gateway rebuild failed"))
 		}
 		e.refreshNetworkStatusLocked()
 		e.publishOperationLocked("")
@@ -213,39 +220,22 @@ func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, err
 
 	ruleSetPath := e.tunnelConfig.SplitRuleSetPath
 	if ruleSetPath == "" {
-		ruleSetPath = e.splitRuleSetPathLocked()
+		ruleSetPath = e.splitRuleSetPathLocked(nextCfg.Mode)
 		e.tunnelConfig.SplitRuleSetPath = ruleSetPath
 	}
 
 	ctx := e.sessionContextLocked()
-	var dynPaths []string
-	var writeErr error
-	if e.splitTracker != nil {
-		dynPaths, writeErr = e.splitTracker.UpdateConfig(ctx, nextCfg)
-	} else {
-		writeErr = splittunnel.WriteRuleSetFile(ruleSetPath, nextCfg, nil)
-		if writeErr == nil {
-			e.syncSplitTrackerLocked(nextCfg, ruleSetPath)
-		}
+	if e.splitTracker == nil {
+		e.syncSplitTrackerLocked(prevCfg, ruleSetPath)
 	}
-	if writeErr != nil {
-		e.mu.Unlock()
-		return nextCfg, writeErr
+	if e.splitTracker == nil {
+		return rollback(fmt.Errorf("split tracker unavailable"))
+	}
+	if _, writeErr := e.splitTracker.UpdateConfig(ctx, nextCfg); writeErr != nil {
+		return rollback(writeErr)
 	}
 
-	session := e.tun
 	e.publishOperationLocked("")
 	e.mu.Unlock()
-
-	matcher, err := splittunnel.CompileMatcher(nextCfg, dynPaths)
-	if err == nil {
-		if selective, ok := session.(tunnel.SelectiveSession); ok {
-			syncCtx, cancel := context.WithTimeout(ctx, splitSyncTimeout)
-			if syncErr := selective.SyncSplitConnections(syncCtx, matcher.ShouldBypass); syncErr != nil && !errors.Is(syncErr, context.Canceled) {
-				slog.Warn("engine: sync split connections", "err", syncErr)
-			}
-			cancel()
-		}
-	}
 	return nextCfg, nil
 }

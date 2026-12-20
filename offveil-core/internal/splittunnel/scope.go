@@ -190,6 +190,31 @@ func winBase(cleanedPath string) string {
 	return cleanedPath
 }
 
+var (
+	robloxVersion  = regexp.MustCompile(`(?i)^version-[a-f0-9]{16}$`)
+	browserVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){2,3}$`)
+)
+
+// Match only version siblings under the selected product. Never grant
+// directory-wide coverage to a shared parent such as Downloads or WindowsApps.
+func versionSiblingPattern(dirs []string, exe string) string {
+	if len(dirs) < 2 {
+		return ""
+	}
+	last := dirs[len(dirs)-1]
+	parent := strings.ToLower(dirs[len(dirs)-2])
+	if parent == "versions" && len(dirs) >= 3 && strings.EqualFold(dirs[len(dirs)-3], "Roblox") && robloxVersion.MatchString(last) && strings.HasPrefix(strings.ToLower(exe), "roblox") {
+		return `version-[a-f0-9]{16}`
+	}
+	if browserVersion.MatchString(last) {
+		switch strings.ToLower(exe) {
+		case "opera.exe", "opera_gx.exe", "vivaldi.exe", "browser.exe":
+			return `[0-9]+(?:\.[0-9]+){2,3}`
+		}
+	}
+	return ""
+}
+
 func resolveWindowsScope(cleanedPath string, includeHostTemp bool) scopeResult {
 	rootPrefix, segs := splitWindowsPath(cleanedPath)
 	if len(segs) <= 1 {
@@ -200,6 +225,11 @@ func resolveWindowsScope(cleanedPath string, includeHostTemp bool) scopeResult {
 		}
 	}
 	dirSegs := segs[:len(segs)-1]
+
+	if pattern := versionSiblingPattern(dirSegs, winBase(cleanedPath)); pattern != "" && !isWindowsBlockedDir(rootPrefix, dirSegs[:len(dirSegs)-1], includeHostTemp) {
+		root := joinWindowsPath(rootPrefix, dirSegs[:len(dirSegs)-1])
+		return scopeResult{Scope: ScopeDirectory, Root: root, Regex: "(?i)^" + regexp.QuoteMeta(root) + `\\` + pattern + `\\`}
+	}
 
 	// Climb above Squirrel/Electron/Phoenix versioned subdirectories
 	// (app-X.Y.Z, phoenix-X.Y.Z) so helpers and auto-updated versions stay
