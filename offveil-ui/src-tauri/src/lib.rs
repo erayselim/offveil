@@ -569,6 +569,9 @@ fn set_dwm_cloaked(win: &tauri::WebviewWindow, cloaked: bool) {
     }
 }
 
+#[cfg(windows)]
+mod panel_frame;
+
 fn apply_native_chrome(win: &tauri::WebviewWindow) {
     // Do not call set_decorations() here: Tauri toggles the Win32 frame
     // asynchronously and flashes native chrome if the window is visible.
@@ -579,17 +582,9 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR,
-            DWMWA_CAPTION_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+            DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
             DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER,
-            WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
-            WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-            WS_SYSMENU, WS_THICKFRAME,
         };
         const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
         if let Ok(hwnd) = win.hwnd() {
@@ -599,34 +594,8 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
             let immersive_dark: i32 = i32::from(dark);
             let no_transition: i32 = 1;
             let backdrop = DWMSBT_NONE;
-            let no_nc = DWMNCRP_DISABLED;
             unsafe {
-                let style = GetWindowLongPtrW(handle, GWL_STYLE);
-                let _ = SetWindowLongPtrW(
-                    handle,
-                    GWL_STYLE,
-                    (style
-                        & !(WS_CAPTION as isize
-                            | WS_BORDER as isize
-                            | WS_THICKFRAME as isize
-                            | WS_DLGFRAME as isize
-                            | WS_SYSMENU as isize
-                            | WS_MINIMIZEBOX as isize
-                            | WS_MAXIMIZEBOX as isize))
-                        | WS_POPUP as isize,
-                );
-                // Keep WS_EX_NOREDIRECTIONBITMAP — WebView2 needs it for
-                // per-pixel transparency so CSS-rounded corners can show through.
-                let ex = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-                let _ = SetWindowLongPtrW(
-                    handle,
-                    GWL_EXSTYLE,
-                    (ex & !(WS_EX_CLIENTEDGE as isize
-                        | WS_EX_WINDOWEDGE as isize
-                        | WS_EX_DLGMODALFRAME as isize
-                        | WS_EX_STATICEDGE as isize))
-                        | WS_EX_TOOLWINDOW as isize,
-                );
+                panel_frame::ensure(handle);
                 let _ = DwmSetWindowAttribute(
                     handle,
                     DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -647,12 +616,6 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
                 );
                 let _ = DwmSetWindowAttribute(
                     handle,
-                    DWMWA_CAPTION_COLOR as u32,
-                    (&color as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    handle,
                     DWMWA_SYSTEMBACKDROP_TYPE as u32,
                     (&backdrop as *const i32).cast(),
                     std::mem::size_of::<i32>() as u32,
@@ -662,21 +625,6 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
                     DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                     (&corner as *const i32).cast(),
                     std::mem::size_of::<i32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    handle,
-                    DWMWA_NCRENDERING_POLICY as u32,
-                    (&no_nc as *const i32).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let _ = SetWindowPos(
-                    handle,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
         }
@@ -954,8 +902,11 @@ fn create_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         .ok()?;
 
     set_dwm_cloaked(&win, true);
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe { panel_frame::install(hwnd.0) };
+    }
     apply_native_chrome(&win);
-    let _ = win.set_skip_taskbar(true);
     position_over_tray(&win);
     Some(win)
 }
@@ -1000,12 +951,15 @@ fn reveal_webview(win: &tauri::WebviewWindow) {
     let _ = win.app_handle().emit("window-revealing", ());
     set_dwm_cloaked(win, true);
     page_set_hidden_now(win, true);
-    let _ = win.set_skip_taskbar(true);
     let _ = win.show();
-    let _ = win.unminimize();
-    // show() can drop DWM cloak / restore a caption; hide that before uncloak.
-    set_dwm_cloaked(win, true);
-    apply_native_chrome(win);
+    if win.is_minimized().unwrap_or(false) {
+        let _ = win.unminimize();
+    }
+    // Leave DWM and the WebView background configured once at creation.
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe { panel_frame::ensure(hwnd.0) };
+    }
     let _ = win.set_focus();
     if window_ready(win.label()) {
         finish_reveal(win);
@@ -1014,7 +968,6 @@ fn reveal_webview(win: &tauri::WebviewWindow) {
 
 fn dismiss_webview(window: &tauri::WebviewWindow) {
     let _ = window.app_handle().emit("window-dismissing", ());
-    apply_native_chrome(window);
     if QUITTING.load(Ordering::SeqCst) {
         DISMISSING.store(false, Ordering::SeqCst);
         let gen = bump_gen();
@@ -1041,8 +994,10 @@ fn dismiss_webview(window: &tauri::WebviewWindow) {
                 page_set_hidden_now(&window, true);
                 set_dwm_cloaked(&window, true);
                 let _ = window.hide();
-                apply_native_chrome(&window);
-                let _ = window.set_skip_taskbar(true);
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    unsafe { panel_frame::ensure(hwnd.0) };
+                }
                 DISMISSING.store(false, Ordering::SeqCst);
                 suspend_hidden_webview(&window, gen);
                 schedule_idle_destroy(app_for_main, gen, IDLE_DESTROY_DELAY);
@@ -1459,9 +1414,6 @@ pub fn run() {
                 }
             }
             WindowEvent::Focused(false) => {
-                if let Some(win) = window.app_handle().get_webview_window(window.label()) {
-                    apply_native_chrome(&win);
-                }
                 if EVER_FOCUSED.load(Ordering::SeqCst)
                     && !QUITTING.load(Ordering::SeqCst)
                     && !native_dialog_active()
