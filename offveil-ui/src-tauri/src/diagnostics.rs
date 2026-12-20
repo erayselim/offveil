@@ -60,14 +60,15 @@ pub fn export(app: tauri::AppHandle) -> Result<Option<DiagnosticsBundle>, String
     command
         .arg("support")
         .arg("--check-network")
+        .arg("--check-discord")
         .arg("--output")
         .arg(&temporary.0);
     if let Some(error) = LAST_ERROR.lock().ok().and_then(|last| last.clone()) {
         command.arg("--ui-error").arg(error);
     }
     // Collection (8 s), connectivity checks (24 s) and the two-route speed
-    // sample (26 s) are each bounded by the core; the rest hashes and zips.
-    let output = crate::command::run(&mut command, Duration::from_secs(75))?;
+    // sample (26 s) and Discord checks (8 s) are each bounded by the core; the rest hashes and zips.
+    let output = crate::command::run(&mut command, Duration::from_secs(85))?;
     if !output.status.success() {
         return Err(format!(
             "Destek dosyası kaydedilemedi: {}",

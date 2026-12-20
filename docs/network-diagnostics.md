@@ -44,11 +44,28 @@ collector drain an entire download.
 
 `-check-network` also adds `system.throughput`: one 4 MB download from
 `speed.cloudflare.com` over the current route, and one bound to the physical
-interface (outside the TUN) when the daemon reports it. Only byte count,
-duration, Mbps and an error class are saved. A large gap between the two rows
-points at the protection path; similar rows point at the line itself. Each
-sample has 12 seconds. The UI command timeout is 75 seconds to cover
-collection, checks, the speed sample and ZIP creation.
+interface (outside the TUN) when the daemon reports it. The report separates time to response headers from body transfer time and includes
+the negotiated HTTP version. Each sample has 12 seconds. The current route
+belongs to the collector and can bypass the selected applications' route.
+
+The desktop export also runs `-check-discord`. This uses the active local
+gateway when available and the current OS route otherwise. It checks up to
+two IPv4 answers for Discord's public Get Gateway API and waits for the first
+WebSocket Hello. The check stops before authentication, records only the route
+and outcomes, and never accesses channels or messages. A successful probe
+cannot confirm the desktop client's own route. The check has eight seconds.
+The desktop export has an overall timeout of 85 seconds.
+
+For a larger comparison, run `offveil-core support -compare-routes -output speed.zip`.
+This optional test downloads up to 48 MB, using one fixed public IPv4 address
+for 16 MB samples on the current route, the physical interface when known,
+and the local SOCKS gateway when active. The SOCKS sample skips TUN capture.
+Compare repeated runs under similar load before attributing a gap to a layer.
+
+A live split session can include `sidecars.split_activity`. Counts cover open
+TUN connections, unresolved owners, matches, matches using the split bypass
+rule and dynamic paths. No process identifiers or executable paths are included.
+The DNS provider label identifies the preferred resolver, not a CDN location.
 
 On macOS the daemon returns its redacted report inside the IPC reply, so an
 unprivileged export is complete. Files the collector cannot read because of

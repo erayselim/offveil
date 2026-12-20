@@ -81,6 +81,8 @@ func main() {
 		output := supportFlags.String("output", "", "ZIP destination (default: Downloads)")
 		uiError := supportFlags.String("ui-error", "", "last UI operation error")
 		checkNetwork := supportFlags.Bool("check-network", false, "check public DNS/TCP/TLS/HTTP over OS routes (up to 24 seconds)")
+		checkDiscord := supportFlags.Bool("check-discord", false, "check the public Discord API and Gateway without signing in")
+		compareRoutes := supportFlags.Bool("compare-routes", false, "compare IPv4 downloads through available routes (up to 48 MB)")
 		var checkURLs, checkTCP networkTargetFlags
 		supportFlags.Var(&checkURLs, "check-url", "additional public HTTPS URL; repeatable, URL path/query are not saved")
 		supportFlags.Var(&checkTCP, "check-tcp", "additional public host:port TCP connect check; repeatable")
@@ -110,6 +112,12 @@ func main() {
 				in.System["throughput"] = support.Throughput(speedCtx, support.EgressName(in))
 				speedCancel()
 			}
+		}
+		if *checkDiscord {
+			in.System["discord_connectivity"] = support.CheckDiscord(context.Background(), in)
+		}
+		if *compareRoutes {
+			in.System["route_comparison"] = support.CompareRoutes(context.Background(), in)
 		}
 		meta, err := support.Write(in, *output)
 		if err != nil {
@@ -172,6 +180,8 @@ Usage:
   offveil-core status          Query service status
   offveil-core client -method ping|status|start|stop|restart|health|test|repair
   offveil-core support [-output /path/to/support.zip]  Save a ZIP without requiring the daemon
+    -check-discord             Check the public API and WebSocket Hello
+    -compare-routes            Compare IPv4 download routes (up to 48 MB)
     [-check-network]           Include public DNS/TCP/TLS/HTTP checks over OS routes
     [-check-url https://host/path] [-check-tcp host:port]  Additional explicit public targets
   offveil-core check-payload   Validate native strategy arguments with the bundled sidecar
