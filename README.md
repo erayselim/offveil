@@ -83,6 +83,21 @@ Every piece of the stack was picked for low resource usage, clean OS integration
 - **Local TCP desync via `ByeDPI` (`ciadpi`):** Runs in pass-through mode first so unfiltered connections pay zero split/disorder overhead, with a built-in `tls_record_fragment` fallback and a WireGuard handshake fallback when ISPs throttle UDP.
 - **Ed25519-signed rulesets & verifiable builds:** Network policy updates are cryptographically signed and can adapt to new ISP blocks without waiting for a full app release. Every release ships with `SHA256SUMS.txt` and GitHub build provenance attestations.
 
+### Memory usage (Windows)
+
+Measured on Windows 11 (10.0.26200, 12 logical CPUs) using `WorkingSetPrivate` across 15 consecutive 1-second samples (median, single session, no synthetic traffic):
+
+| State | `1.1.1-beta.3` | `1.1.1-beta.4` | Change |
+| --- | ---: | ---: | ---: |
+| Disconnected, initial tray | 38.78 MiB | 6.21 MiB | -84% |
+| Connected, tray (+60 s after hide) | 50.57 MiB | 22.57 to 23.56 MiB | -53% to -55% |
+| Connected, panel open (idle, 8 s+) | 133.43 MiB | 40.70 MiB | -69.5% |
+| `offveil-core` (connected, panel open) | 25.68 MiB | 17.50 MiB | -31.9% |
+
+Right after opening the panel or hiding it, WebView2 stays alive for 25 seconds so total usage temporarily peaks around 100 to 147 MiB before dropping once the WebView closes. In the connected tray state (+60 s), Private Bytes dropped from 253.88 MiB to 70.75 MiB (-72.1%).
+
+macOS memory numbers have not been measured yet.
+
 For the full technical breakdown, see [docs/network-architecture.md](docs/network-architecture.md).
 
 ## Repo layout

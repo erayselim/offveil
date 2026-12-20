@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "offveil-ui"
-version = "1.1.1-beta.3"
+version = "1.1.1-beta.4"
 dependencies = [
  "reqwest",
  "rustls",
