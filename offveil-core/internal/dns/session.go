@@ -180,6 +180,8 @@ func (s *session) Info() Info {
 		Queries:        q,
 		PlainFallbacks: s.stub.FallbackHits(),
 		DoHMode:        s.client.Mode(),
+		Transport:      s.client.Transport(),
+		LastErrorClass: s.client.LastErrorClass(),
 		LastPoisonID:   lastID,
 		LastPoisonHost: lastHost,
 	}

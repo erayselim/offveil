@@ -255,7 +255,10 @@ func TestDoHSupportsHTTP3(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			client := NewDoHClient(nil)
+			t.Cleanup(client.Close)
 			client.endpoints = []string{"https://doh.test/dns-query"}
+			client.altEndpoints = nil
+			client.dotEndpoints = nil
 			client.preferred = "https://doh.test/dns-query"
 			client.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				reqMsg := new(mdns.Msg)

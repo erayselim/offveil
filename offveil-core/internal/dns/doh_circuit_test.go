@@ -10,7 +10,11 @@ import (
 
 func TestDoHCircuitOpensAfterFailures(t *testing.T) {
 	c := NewDoHClient(DefaultPoisonSet())
+	t.Cleanup(c.Close)
 	c.endpoints = []string{"https://127.0.0.1:1/dns-query"}
+	c.altEndpoints = nil
+	c.dotEndpoints = nil
+	c.preferred = c.endpoints[0]
 
 	msg := new(mdns.Msg)
 	msg.SetQuestion("example.com.", mdns.TypeA)

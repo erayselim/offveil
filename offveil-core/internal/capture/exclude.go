@@ -28,6 +28,7 @@ func DefaultExcludePrefixes() []netip.Prefix {
 // including equivalent addresses on IPv6-only physical networks.
 func BootstrapExcludePrefixes() []netip.Prefix {
 	return []netip.Prefix{
+		// Primary providers: Cloudflare, Google, Quad9
 		netip.MustParsePrefix("1.1.1.1/32"),
 		netip.MustParsePrefix("1.0.0.1/32"),
 		netip.MustParsePrefix("8.8.8.8/32"),
@@ -40,6 +41,21 @@ func BootstrapExcludePrefixes() []netip.Prefix {
 		netip.MustParsePrefix("2001:4860:4860::8844/128"),
 		netip.MustParsePrefix("2620:fe::fe/128"),
 		netip.MustParsePrefix("2620:fe::9/128"),
+		// Secondary providers: Control D (p0), DNS.SB, Wikimedia DNS, AdGuard (unfiltered)
+		netip.MustParsePrefix("76.76.2.0/32"),
+		netip.MustParsePrefix("76.76.10.0/32"),
+		netip.MustParsePrefix("45.11.45.11/32"),
+		netip.MustParsePrefix("185.222.222.222/32"),
+		netip.MustParsePrefix("185.71.138.138/32"),
+		netip.MustParsePrefix("94.140.14.140/32"),
+		netip.MustParsePrefix("94.140.14.141/32"),
+		netip.MustParsePrefix("2606:1a40::0/128"),
+		netip.MustParsePrefix("2606:1a40:1::0/128"),
+		netip.MustParsePrefix("2a11::/128"),
+		netip.MustParsePrefix("2a09::/128"),
+		netip.MustParsePrefix("2001:67c:930::1/128"),
+		netip.MustParsePrefix("2a10:50c0::1:ff/128"),
+		netip.MustParsePrefix("2a10:50c0::2:ff/128"),
 	}
 }
 

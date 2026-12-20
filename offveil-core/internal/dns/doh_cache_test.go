@@ -22,6 +22,9 @@ func testDoHClient(t *testing.T, answer func(*http.Request, *mdns.Msg) (*mdns.Ms
 	t.Helper()
 	c := NewDoHClient(DefaultPoisonSet())
 	c.endpoints = []string{"https://primary.test/dns-query"}
+	c.altEndpoints = nil
+	c.dotEndpoints = nil
+	c.preferred = c.endpoints[0]
 	c.client = &http.Client{Transport: dohTransportFunc(func(r *http.Request) (*http.Response, error) {
 		wire, err := io.ReadAll(r.Body)
 		if err != nil {

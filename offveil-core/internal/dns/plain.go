@@ -10,13 +10,16 @@ import (
 	mdns "github.com/miekg/dns"
 )
 
-// Plain UDP resolvers used when DoH/443 is unreachable.
-// Never use the system resolver here - after leak-guard it points at our stub (loop).
+// Plain UDP resolvers used as a last resort when all encrypted DNS tiers fail.
+// Never use the system resolver here - after steering it points at our stub (loop).
 var defaultPlainUDP = []string{
 	"8.8.8.8:53",
 	"9.9.9.9:53",
+	"149.112.112.112:53",
 	"1.1.1.1:53",
 	"1.0.0.1:53",
+	"76.76.2.0:53",
+	"45.11.45.11:53",
 }
 
 const plainUDPBudget = 3 * time.Second
