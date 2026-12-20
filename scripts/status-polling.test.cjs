@@ -81,19 +81,18 @@ function harness({ visible = true, refresh = async () => {}, visibility } = {}) 
   };
 }
 
-test("hidden tray window polls slowly and reveal refreshes immediately", async (t) => {
+test("hidden tray window stops polling and reveal refreshes immediately", async (t) => {
   const h = harness({ visible: false });
   t.after(h.cleanup);
   await flush();
-  await h.advance(29_999);
+  await h.advance(60_000);
   assert.equal(h.calls, 0);
-  await h.advance(1);
-  assert.equal(h.calls, 1);
+  assert.equal(h.timers, 0);
   h.emit("window-revealing");
   await flush();
-  assert.equal(h.calls, 2);
+  assert.equal(h.calls, 1);
   await h.advance(2500);
-  assert.equal(h.calls, 3);
+  assert.equal(h.calls, 2);
 });
 
 test("slow status request cannot overlap even across hide/reveal", async (t) => {
@@ -142,9 +141,8 @@ for (const rejected of [false, true]) {
     if (rejected) pending.reject(new Error("native window unavailable"));
     else pending.resolve(true);
     await flush();
-    await h.advance(2500);
+    await h.advance(60_000);
     assert.equal(h.calls, 0);
-    await h.advance(27_500);
-    assert.equal(h.calls, 1);
+    assert.equal(h.timers, 0);
   });
 }

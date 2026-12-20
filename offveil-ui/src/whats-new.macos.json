@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1-beta.3",
+  "version": "1.1.1-beta.4",
   "notes": {
-    "tr": "Beta: Şifreli DNS yedekleri (alternatif DoH ve DoT) ve şifresiz geçiş uyarısı eklendi. Bölünmüş tünelleme, QUIC geçişi, yan süreç zaman aşımı ve destek tanıları iyileştirildi.",
-    "en": "Beta: Added tiered encrypted DNS failover (alternative DoH and DoT) with a plaintext fallback notice. Improved split tunneling, QUIC fallback, sidecar TCP timeouts, and diagnostics."
+    "tr": "Beta: Bellek kullanımı düşürüldü. Panel yalnızca açıldığında oluşturuluyor ve tepside 25 sn sonra kapanıyor; core bellek limitleri sıkılaştırıldı, güncelleme ve tercih yönetimi Rust tarafına taşındı.",
+    "en": "Beta: Lower memory usage across idle and tray states. The panel WebView is created on demand and closed 25 s after hiding, core heap limits are tighter, and update checks and UI prefs now run in Rust."
   }
 }

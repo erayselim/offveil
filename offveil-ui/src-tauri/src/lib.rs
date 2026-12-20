@@ -9,18 +9,24 @@ mod payload;
 mod service;
 mod split_tunnel;
 mod tray_icon;
+mod ui_prefs;
 
+use app_updates::{UpdateManager, UpdatePrefs, UpdateStateSnapshot};
 use core_ipc::{DiagnosticsBundle, SplitTunnelApp, SplitTunnelConfig, Status, TestReport};
+use serde::Serialize;
 use service::BootstrapInfo;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::PageLoadEvent,
-    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, Theme, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, Theme, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
+use ui_prefs::UiPrefsStore;
 
 /// True while we are intentionally quitting (stop core service first).
 pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -29,6 +35,23 @@ static BLUR_HIDE: AtomicBool = AtomicBool::new(false);
 /// Blur-to-tray only after the window has been focused once (avoids hiding on launch).
 static EVER_FOCUSED: AtomicBool = AtomicBool::new(false);
 static NATIVE_DIALOG_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// Number of in-flight UI-initiated IPC operations whose promise still expects a reply.
+static ACTIVE_UI_OPS: AtomicUsize = AtomicUsize::new(0);
+/// True while WebView2 TrySuspend is asynchronously completing.
+static WEBVIEW_SUSPENDING: AtomicBool = AtomicBool::new(false);
+/// Last known core status cached in Rust so lazy WebView recreates hydrate instantly.
+static CACHED_STATUS: OnceLock<Mutex<Option<Status>>> = OnceLock::new();
+
+pub(crate) fn cache_status(status: Option<Status>) {
+    let lock = CACHED_STATUS.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = status;
+}
+
+fn cached_status() -> Option<Status> {
+    let lock = CACHED_STATUS.get_or_init(|| Mutex::new(None));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 pub(crate) struct NativeDialogGuard;
 
@@ -46,6 +69,27 @@ pub(crate) fn begin_native_dialog() -> NativeDialogGuard {
 
 pub(crate) fn native_dialog_active() -> bool {
     NATIVE_DIALOG_DEPTH.load(Ordering::SeqCst) > 0
+}
+
+struct UiOpGuard {
+    app: AppHandle,
+}
+
+impl Drop for UiOpGuard {
+    fn drop(&mut self) {
+        if ACTIVE_UI_OPS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            schedule_post_op_idle(self.app.clone());
+        }
+    }
+}
+
+fn begin_ui_op(app: &AppHandle) -> UiOpGuard {
+    ACTIVE_UI_OPS.fetch_add(1, Ordering::SeqCst);
+    UiOpGuard { app: app.clone() }
+}
+
+fn active_ui_ops() -> usize {
+    ACTIVE_UI_OPS.load(Ordering::SeqCst)
 }
 
 pub(crate) fn strip_windows_verbatim(path: &std::path::Path) -> std::path::PathBuf {
@@ -74,6 +118,9 @@ static TRAY_LOCALE_EN: AtomicBool = AtomicBool::new(false);
 
 const TRAY_ID: &str = "main";
 const REVEAL_MS: u64 = 160;
+/// Wait this long after hiding to tray before destroying the WebView process
+/// tree; short reopens resume quickly while longer tray idles release it.
+const IDLE_DESTROY_DELAY: Duration = Duration::from_secs(25);
 
 /// Fully transparent native fill so CSS `clip-path` can anti-alias the corners.
 /// `SetWindowRgn` is a 1-bit mask and looks pixelated; do not bring it back.
@@ -115,8 +162,31 @@ fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialSnapshot {
+    cached_status: Option<Status>,
+    autostart_on: bool,
+    autoconnect_on: bool,
+    update_state: UpdateStateSnapshot,
+    prefs_persisted: bool,
+}
+
+#[tauri::command]
+fn get_initial_snapshot(app: AppHandle) -> InitialSnapshot {
+    let prefs_persisted = app.state::<UiPrefsStore>().has_persisted_file(&app);
+    InitialSnapshot {
+        cached_status: cached_status(),
+        autostart_on: autostart::pref_enabled(&app),
+        autoconnect_on: autoconnect::pref_enabled(&app),
+        update_state: app.state::<UpdateManager>().snapshot(),
+        prefs_persisted,
+    }
+}
+
 #[tauri::command]
 async fn ensure_service(app: AppHandle) -> Result<BootstrapInfo, String> {
+    let _op = begin_ui_op(&app);
     let parent_hwnd = main_window_hwnd(&app);
     let result = run_blocking(move || service::ensure_service(parent_hwnd)).await;
     if let Err(ref error) = result {
@@ -138,10 +208,10 @@ async fn get_status() -> Result<Status, String> {
         }
     })
     .await;
-    if let Err(ref error) = result {
-        if !error.starts_with("not_connected:") {
-            diagnostics::record_error("status", error);
-        }
+    match &result {
+        Ok(s) => cache_status(Some(s.clone())),
+        Err(error) if error.starts_with("not_connected:") => cache_status(None),
+        Err(error) => diagnostics::record_error("status", error),
     }
     result
 }
@@ -151,6 +221,7 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
     if QUITTING.load(Ordering::SeqCst) {
         return Err("Uygulama kapanıyor".into());
     }
+    let _op = begin_ui_op(&app);
     let config_dir = split_tunnel::config_dir(&app);
     let result = run_blocking(move || {
         if QUITTING.load(Ordering::SeqCst) {
@@ -178,8 +249,14 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
         }
     })
     .await;
-    if let Err(ref error) = result {
-        diagnostics::record_error("protection", error);
+    match &result {
+        Ok(s) => {
+            cache_status(Some(s.clone()));
+            if enabled {
+                app_updates::trigger_silent_check_if_enabled(&app);
+            }
+        }
+        Err(error) => diagnostics::record_error("protection", error),
     }
     result
 }
@@ -189,6 +266,7 @@ async fn restart_protection(app: AppHandle) -> Result<Status, String> {
     if QUITTING.load(Ordering::SeqCst) {
         return Err("Uygulama kapanıyor".into());
     }
+    let _op = begin_ui_op(&app);
     let config_dir = split_tunnel::config_dir(&app);
     let result = run_blocking(move || {
         if QUITTING.load(Ordering::SeqCst) {
@@ -199,8 +277,9 @@ async fn restart_protection(app: AppHandle) -> Result<Status, String> {
         core_ipc::restart()
     })
     .await;
-    if let Err(ref error) = result {
-        diagnostics::record_error("restart", error);
+    match &result {
+        Ok(s) => cache_status(Some(s.clone())),
+        Err(error) => diagnostics::record_error("restart", error),
     }
     result
 }
@@ -210,9 +289,10 @@ async fn revert_network(app: AppHandle) -> Result<Status, String> {
     if QUITTING.load(Ordering::SeqCst) {
         return Err("Uygulama kapanıyor".into());
     }
+    let _op = begin_ui_op(&app);
     autoconnect::cancel_pending();
     let parent_hwnd = main_window_hwnd(&app);
-    run_blocking(move || {
+    let result = run_blocking(move || {
         if core_ipc::is_reachable() {
             match core_ipc::repair() {
                 Ok(s) => return Ok(s),
@@ -248,11 +328,16 @@ async fn revert_network(app: AppHandle) -> Result<Status, String> {
             Err(e) => Err(e),
         }
     })
-    .await
+    .await;
+    if let Ok(ref s) = result {
+        cache_status(Some(s.clone()));
+    }
+    result
 }
 
 #[tauri::command]
-async fn run_connection_test() -> Result<TestReport, String> {
+async fn run_connection_test(app: AppHandle) -> Result<TestReport, String> {
+    let _op = begin_ui_op(&app);
     run_blocking(|| {
         if !core_ipc::is_reachable() {
             return Err("not_connected: Core servisine bağlanılamadı".into());
@@ -264,6 +349,7 @@ async fn run_connection_test() -> Result<TestReport, String> {
 
 #[tauri::command]
 async fn export_diagnostics(app: AppHandle) -> Result<Option<DiagnosticsBundle>, String> {
+    let _op = begin_ui_op(&app);
     run_blocking(move || diagnostics::export(app)).await
 }
 
@@ -380,8 +466,7 @@ async fn core_path() -> Option<String> {
     .flatten()
 }
 
-#[tauri::command]
-async fn prepare_update() -> Result<(), String> {
+pub(crate) async fn prepare_update_for_install() -> Result<(), String> {
     autoconnect::cancel_pending();
     #[cfg(target_os = "macos")]
     QUITTING.store(true, Ordering::SeqCst);
@@ -406,14 +491,12 @@ async fn prepare_update() -> Result<(), String> {
     result
 }
 
-#[tauri::command]
-fn cancel_update() {
+pub(crate) fn cancel_update_after_error() {
     #[cfg(target_os = "macos")]
     QUITTING.store(false, Ordering::SeqCst);
 }
 
-#[tauri::command]
-fn finish_update(app: AppHandle) {
+pub(crate) fn finish_update_after_install(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         QUITTING.store(true, Ordering::SeqCst);
@@ -486,6 +569,9 @@ fn set_dwm_cloaked(win: &tauri::WebviewWindow, cloaked: bool) {
     }
 }
 
+#[cfg(windows)]
+mod panel_frame;
+
 fn apply_native_chrome(win: &tauri::WebviewWindow) {
     // Do not call set_decorations() here: Tauri toggles the Win32 frame
     // asynchronously and flashes native chrome if the window is visible.
@@ -496,17 +582,9 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR,
-            DWMWA_CAPTION_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+            DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
             DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER,
-            WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
-            WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-            WS_SYSMENU, WS_THICKFRAME,
         };
         const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
         if let Ok(hwnd) = win.hwnd() {
@@ -516,34 +594,8 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
             let immersive_dark: i32 = i32::from(dark);
             let no_transition: i32 = 1;
             let backdrop = DWMSBT_NONE;
-            let no_nc = DWMNCRP_DISABLED;
             unsafe {
-                let style = GetWindowLongPtrW(handle, GWL_STYLE);
-                let _ = SetWindowLongPtrW(
-                    handle,
-                    GWL_STYLE,
-                    (style
-                        & !(WS_CAPTION as isize
-                            | WS_BORDER as isize
-                            | WS_THICKFRAME as isize
-                            | WS_DLGFRAME as isize
-                            | WS_SYSMENU as isize
-                            | WS_MINIMIZEBOX as isize
-                            | WS_MAXIMIZEBOX as isize))
-                        | WS_POPUP as isize,
-                );
-                // Keep WS_EX_NOREDIRECTIONBITMAP — WebView2 needs it for
-                // per-pixel transparency so CSS-rounded corners can show through.
-                let ex = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-                let _ = SetWindowLongPtrW(
-                    handle,
-                    GWL_EXSTYLE,
-                    (ex & !(WS_EX_CLIENTEDGE as isize
-                        | WS_EX_WINDOWEDGE as isize
-                        | WS_EX_DLGMODALFRAME as isize
-                        | WS_EX_STATICEDGE as isize))
-                        | WS_EX_TOOLWINDOW as isize,
-                );
+                panel_frame::ensure(handle);
                 let _ = DwmSetWindowAttribute(
                     handle,
                     DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -564,12 +616,6 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
                 );
                 let _ = DwmSetWindowAttribute(
                     handle,
-                    DWMWA_CAPTION_COLOR as u32,
-                    (&color as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    handle,
                     DWMWA_SYSTEMBACKDROP_TYPE as u32,
                     (&backdrop as *const i32).cast(),
                     std::mem::size_of::<i32>() as u32,
@@ -579,21 +625,6 @@ fn apply_native_chrome(win: &tauri::WebviewWindow) {
                     DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                     (&corner as *const i32).cast(),
                     std::mem::size_of::<i32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    handle,
-                    DWMWA_NCRENDERING_POLICY as u32,
-                    (&no_nc as *const i32).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let _ = SetWindowPos(
-                    handle,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
         }
@@ -616,9 +647,20 @@ fn current_gen() -> u64 {
     MAIN_GEN.load(Ordering::SeqCst)
 }
 
-/// Request lower inactive WebView2 memory usage without suspending scripts or
-/// discarding the page (updates and in-flight IPC must keep running).
-fn set_webview_memory_target(win: &tauri::WebviewWindow, hidden: bool, gen: u64) {
+#[tauri::command]
+fn set_panel_idle(window: tauri::WebviewWindow, idle: bool) {
+    let gen = current_gen();
+    if !DISMISSING.load(Ordering::SeqCst)
+        && window.is_visible().unwrap_or(false)
+        && (!idle || (active_ui_ops() == 0 && !native_dialog_active()))
+    {
+        set_webview_memory_target(&window, idle, gen);
+    }
+}
+
+/// Request lower inactive WebView2 memory usage when scripts must stay alive
+/// (e.g. an in-flight IPC reply is still pending while hidden).
+fn set_webview_memory_target(win: &tauri::WebviewWindow, low: bool, gen: u64) {
     #[cfg(windows)]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -627,14 +669,10 @@ fn set_webview_memory_target(win: &tauri::WebviewWindow, hidden: bool, gen: u64)
         };
         use windows_core::Interface;
 
-        // COM access runs on the WebView's thread. A delayed hide callback must
-        // not lower the memory target after a newer tray click has revealed it.
         let _ = win.with_webview(move |webview| {
             if current_gen() != gen {
                 return;
             }
-            // Older runtimes can lack this interface; memory tuning must never
-            // prevent showing the window or interrupt background operations.
             unsafe {
                 let Ok(core) = webview.controller().CoreWebView2() else {
                     return;
@@ -642,7 +680,7 @@ fn set_webview_memory_target(win: &tauri::WebviewWindow, hidden: bool, gen: u64)
                 let Ok(core) = core.cast::<ICoreWebView2_19>() else {
                     return;
                 };
-                let target = if hidden {
+                let target = if low {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
                 } else {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
@@ -652,7 +690,225 @@ fn set_webview_memory_target(win: &tauri::WebviewWindow, hidden: bool, gen: u64)
         });
     }
     #[cfg(not(windows))]
-    let _ = (win, hidden, gen);
+    let _ = (win, low, gen);
+}
+
+/// Suspend the hidden WebView2 renderer when no JS work is pending, or fall
+/// back to LOW memory target if an IPC operation is still in-flight.
+fn suspend_hidden_webview(win: &tauri::WebviewWindow, gen: u64) {
+    if active_ui_ops() > 0 || native_dialog_active() {
+        set_webview_memory_target(win, true, gen);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use webview2_com::{
+            Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            },
+            TrySuspendCompletedHandler,
+        };
+        use windows_core::Interface;
+
+        let _ = win.with_webview(move |webview| {
+            if current_gen() != gen || QUITTING.load(Ordering::SeqCst) {
+                return;
+            }
+            unsafe {
+                let controller = webview.controller();
+                let _ = controller.SetIsVisible(false);
+                let Ok(core) = controller.CoreWebView2() else {
+                    return;
+                };
+                let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                        let _ = core19
+                            .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                    }
+                    return;
+                };
+                WEBVIEW_SUSPENDING.store(true, Ordering::SeqCst);
+                let core3_cb = core3.clone();
+                let controller_cb = controller.clone();
+                let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
+                    WEBVIEW_SUSPENDING.store(false, Ordering::SeqCst);
+                    let suspended = res.is_ok() && ok;
+                    if current_gen() != gen {
+                        if suspended {
+                            let _ = core3_cb.Resume();
+                            if !DISMISSING.load(Ordering::SeqCst)
+                                && !QUITTING.load(Ordering::SeqCst)
+                            {
+                                let _ = controller_cb.SetIsVisible(true);
+                            }
+                        }
+                    } else if !suspended {
+                        if let Ok(core19) = core3_cb.cast::<ICoreWebView2_19>() {
+                            let _ = core19.SetMemoryUsageTargetLevel(
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                            );
+                        }
+                    }
+                    Ok(())
+                }));
+                if core3.TrySuspend(&handler).is_err() {
+                    WEBVIEW_SUSPENDING.store(false, Ordering::SeqCst);
+                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                        let _ = core19
+                            .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (win, gen);
+}
+
+/// Wake a suspended WebView2 before showing or destroying it.
+/// WebView2 `DestroyWindow` can hang if invoked while suspended.
+fn resume_webview(win: &tauri::WebviewWindow, gen: u64, make_visible: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::{Interface, BOOL};
+
+        let _ = win.with_webview(move |webview| {
+            if make_visible && current_gen() != gen {
+                return;
+            }
+            unsafe {
+                let controller = webview.controller();
+                if make_visible {
+                    let _ = controller.SetIsVisible(true);
+                }
+                let Ok(core) = controller.CoreWebView2() else {
+                    return;
+                };
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let mut suspended = BOOL(0);
+                    if core3.IsSuspended(&mut suspended).is_ok() && suspended.as_bool() {
+                        let _ = core3.Resume();
+                    }
+                }
+                if make_visible {
+                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                        let _ = core19.SetMemoryUsageTargetLevel(
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                        );
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (win, gen, make_visible);
+}
+
+fn schedule_idle_destroy(app: AppHandle, gen: u64, delay: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if current_gen() != gen
+                || QUITTING.load(Ordering::SeqCst)
+                || DISMISSING.load(Ordering::SeqCst)
+                || native_dialog_active()
+                || active_ui_ops() > 0
+                || app_for_main.state::<UpdateManager>().is_installing()
+            {
+                return;
+            }
+            if WEBVIEW_SUSPENDING.load(Ordering::SeqCst) {
+                schedule_idle_destroy(app_for_main, gen, Duration::from_millis(500));
+                return;
+            }
+            let Some(win) = app_for_main.get_webview_window("main") else {
+                return;
+            };
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            resume_webview(&win, gen, false);
+            WEBVIEW_READY.store(false, Ordering::SeqCst);
+            EVER_FOCUSED.store(false, Ordering::SeqCst);
+            BLUR_HIDE.store(false, Ordering::SeqCst);
+            DISMISSING.store(false, Ordering::SeqCst);
+            WEBVIEW_SUSPENDING.store(false, Ordering::SeqCst);
+            let _ = win.destroy();
+        });
+    });
+}
+
+fn schedule_post_op_idle(app: AppHandle) {
+    std::thread::spawn(move || {
+        // Give JS microtasks a moment to settle the completed command response.
+        std::thread::sleep(Duration::from_secs(1));
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if QUITTING.load(Ordering::SeqCst)
+                || DISMISSING.load(Ordering::SeqCst)
+                || native_dialog_active()
+                || active_ui_ops() > 0
+            {
+                return;
+            }
+            let Some(win) = app_for_main.get_webview_window("main") else {
+                return;
+            };
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            let gen = current_gen();
+            suspend_hidden_webview(&win, gen);
+            schedule_idle_destroy(app_for_main, gen, IDLE_DESTROY_DELAY);
+        });
+    });
+}
+
+fn create_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("main") {
+        return Some(win);
+    }
+    WEBVIEW_READY.store(false, Ordering::SeqCst);
+    EVER_FOCUSED.store(false, Ordering::SeqCst);
+    DISMISSING.store(false, Ordering::SeqCst);
+    BLUR_HIDE.store(false, Ordering::SeqCst);
+    WEBVIEW_SUSPENDING.store(false, Ordering::SeqCst);
+
+    let dark = app
+        .state::<UiPrefsStore>()
+        .get(app)
+        .dark_theme
+        .unwrap_or(true);
+    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("offveil")
+        .inner_size(420.0, 520.0)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .skip_taskbar(true)
+        .visible(false)
+        .theme(Some(if dark { Theme::Dark } else { Theme::Light }))
+        // Disables wry's Windows OLE IDropTarget registration, avoiding its
+        // per-destroy COM reference leak when windows are lazily recreated.
+        .disable_drag_drop_handler()
+        .build()
+        .ok()?;
+
+    set_dwm_cloaked(&win, true);
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe { panel_frame::install(hwnd.0) };
+    }
+    apply_native_chrome(&win);
+    position_over_tray(&win);
+    Some(win)
 }
 
 /// Freeze #root opacity without a transition (safe to call while cloaked/hidden).
@@ -691,16 +947,19 @@ fn finish_reveal(win: &tauri::WebviewWindow) {
 fn reveal_webview(win: &tauri::WebviewWindow) {
     DISMISSING.store(false, Ordering::SeqCst);
     let gen = bump_gen();
-    set_webview_memory_target(win, false, gen);
+    resume_webview(win, gen, true);
     let _ = win.app_handle().emit("window-revealing", ());
     set_dwm_cloaked(win, true);
     page_set_hidden_now(win, true);
-    let _ = win.set_skip_taskbar(true);
     let _ = win.show();
-    let _ = win.unminimize();
-    // show() can drop DWM cloak / restore a caption; hide that before uncloak.
-    set_dwm_cloaked(win, true);
-    apply_native_chrome(win);
+    if win.is_minimized().unwrap_or(false) {
+        let _ = win.unminimize();
+    }
+    // Leave DWM and the WebView background configured once at creation.
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe { panel_frame::ensure(hwnd.0) };
+    }
     let _ = win.set_focus();
     if window_ready(win.label()) {
         finish_reveal(win);
@@ -709,9 +968,10 @@ fn reveal_webview(win: &tauri::WebviewWindow) {
 
 fn dismiss_webview(window: &tauri::WebviewWindow) {
     let _ = window.app_handle().emit("window-dismissing", ());
-    apply_native_chrome(window);
     if QUITTING.load(Ordering::SeqCst) {
         DISMISSING.store(false, Ordering::SeqCst);
+        let gen = bump_gen();
+        resume_webview(window, gen, false);
         page_set_hidden_now(window, true);
         set_dwm_cloaked(window, true);
         let _ = window.hide();
@@ -734,10 +994,13 @@ fn dismiss_webview(window: &tauri::WebviewWindow) {
                 page_set_hidden_now(&window, true);
                 set_dwm_cloaked(&window, true);
                 let _ = window.hide();
-                apply_native_chrome(&window);
-                let _ = window.set_skip_taskbar(true);
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    unsafe { panel_frame::ensure(hwnd.0) };
+                }
                 DISMISSING.store(false, Ordering::SeqCst);
-                set_webview_memory_target(&window, true, gen);
+                suspend_hidden_webview(&window, gen);
+                schedule_idle_destroy(app_for_main, gen, IDLE_DESTROY_DELAY);
             }
         });
     });
@@ -785,6 +1048,9 @@ fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         position_over_tray(&win);
         reveal_webview(&win);
+    } else {
+        let _ = bump_gen();
+        let _ = create_main_window(app);
     }
 }
 
@@ -798,6 +1064,8 @@ fn toggle_main(app: &AppHandle) {
         } else {
             show_main(app);
         }
+    } else {
+        show_main(app);
     }
 }
 
@@ -861,6 +1129,9 @@ fn hide_to_tray(app: AppHandle) {
 
 #[tauri::command]
 fn set_native_theme(app: AppHandle, dark: bool) {
+    app.state::<UiPrefsStore>().update(&app, |p| {
+        p.dark_theme = Some(dark);
+    });
     set_win32_popup_mode(dark);
     app.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
     if let Some(win) = app.get_webview_window("main") {
@@ -869,18 +1140,24 @@ fn set_native_theme(app: AppHandle, dark: bool) {
 }
 
 #[tauri::command]
-fn set_tray_locale(_app: AppHandle, locale: String) {
+fn set_tray_locale(app: AppHandle, locale: String) {
     let english = locale.eq_ignore_ascii_case("en");
+    app.state::<UiPrefsStore>().update(&app, |p| {
+        p.locale = Some(if english { "en" } else { "tr" }.into());
+    });
     if TRAY_LOCALE_EN.load(Ordering::SeqCst) == english {
         return;
     }
     #[cfg(not(target_os = "macos"))]
-    apply_tray_locale(&_app, english);
+    apply_tray_locale(&app, english);
 }
 
 /// Change the tray appearance: `"system"` or `"default"` (the green brand icon).
 #[tauri::command]
 fn set_app_icon(app: AppHandle, variant: String) -> Result<(), String> {
+    app.state::<UiPrefsStore>().update(&app, |p| {
+        p.app_icon = Some(variant.clone());
+    });
     tray_icon::set_preference(&app, &variant)
 }
 
@@ -909,11 +1186,13 @@ async fn set_split_tunnel(
     app: AppHandle,
     config: SplitTunnelConfig,
 ) -> Result<SplitTunnelConfig, String> {
+    let _op = begin_ui_op(&app);
     run_blocking(move || split_tunnel::set_config(&app, config)).await
 }
 
 #[tauri::command]
 async fn pick_split_tunnel_apps(app: AppHandle) -> Result<Vec<SplitTunnelApp>, String> {
+    let _op = begin_ui_op(&app);
     run_blocking(move || split_tunnel::pick_apps(app)).await
 }
 
@@ -989,6 +1268,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            get_initial_snapshot,
+            set_panel_idle,
             probe_bootstrap,
             ensure_service,
             get_status,
@@ -998,10 +1279,13 @@ pub fn run() {
             run_connection_test,
             export_diagnostics,
             open_diag_folder,
-            prepare_update,
-            finish_update,
-            cancel_update,
-            app_updates::check_app_update,
+            app_updates::update_get_state,
+            app_updates::update_check,
+            app_updates::update_start_download,
+            app_updates::update_install,
+            app_updates::update_cancel_install_after,
+            app_updates::update_set_prefs,
+            app_updates::update_sync_prefs,
             core_path,
             hide_to_tray,
             set_native_theme,
@@ -1018,6 +1302,23 @@ pub fn run() {
             list_running_apps
         ])
         .setup(move |app| {
+            let prefs_store = UiPrefsStore::default();
+            let prefs = prefs_store.get(app.handle());
+            let dark_theme = prefs.dark_theme.unwrap_or(true);
+            set_win32_popup_mode(dark_theme);
+            if let Some(ref loc) = prefs.locale {
+                TRAY_LOCALE_EN.store(loc.eq_ignore_ascii_case("en"), Ordering::SeqCst);
+            }
+            if let Some(ref icon) = prefs.app_icon {
+                tray_icon::init_preference(icon);
+            }
+            let update_prefs = UpdatePrefs {
+                auto_check: prefs.auto_check_updates,
+                auto_download: prefs.auto_download_updates,
+            };
+            app.manage(prefs_store);
+            app.manage(UpdateManager::new(update_prefs));
+
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("offveil")
                 .icon(tray_icon::image()?)
@@ -1064,18 +1365,19 @@ pub fn run() {
                 autostart::sync_on_launch(&autostart_app);
             });
             autoconnect::spawn(app.handle());
+            app_updates::spawn_startup_check(app.handle());
 
-            if let Some(win) = app.get_webview_window("main") {
-                set_dwm_cloaked(&win, true);
-                apply_native_chrome(&win);
-                let _ = win.set_skip_taskbar(true);
-                if start_hidden {
-                    dismiss_webview(&win);
-                } else {
-                    position_over_tray(&win);
-                }
+            app.set_theme(Some(if dark_theme {
+                Theme::Dark
+            } else {
+                Theme::Light
+            }));
+
+            // When launched with --tray / --minimized, defer creating the WebView
+            // until the user opens the tray panel.
+            if !start_hidden {
+                let _ = create_main_window(app.handle());
             }
-            app.set_theme(Some(Theme::Dark));
             Ok(())
         })
         .on_page_load(|webview, payload| {
@@ -1092,12 +1394,8 @@ pub fn run() {
                 apply_native_chrome(&win);
                 if win.is_visible().unwrap_or(false) {
                     finish_reveal(&win);
-                } else if label == "main" && !START_HIDDEN.load(Ordering::SeqCst) {
+                } else if !START_HIDDEN.load(Ordering::SeqCst) {
                     show_main(app);
-                } else {
-                    // --tray also starts a WebView. Apply the target after its
-                    // initial page load, even if the hide fade finished first.
-                    set_webview_memory_target(&win, true, current_gen());
                 }
             }
         })
@@ -1106,10 +1404,16 @@ pub fn run() {
                 api.prevent_close();
                 hide_window_to_tray(window);
             }
-            WindowEvent::Focused(false) => {
-                if let Some(win) = window.app_handle().get_webview_window(window.label()) {
-                    apply_native_chrome(&win);
+            WindowEvent::Destroyed => {
+                if window.label() == "main" {
+                    WEBVIEW_READY.store(false, Ordering::SeqCst);
+                    EVER_FOCUSED.store(false, Ordering::SeqCst);
+                    DISMISSING.store(false, Ordering::SeqCst);
+                    BLUR_HIDE.store(false, Ordering::SeqCst);
+                    WEBVIEW_SUSPENDING.store(false, Ordering::SeqCst);
                 }
+            }
+            WindowEvent::Focused(false) => {
                 if EVER_FOCUSED.load(Ordering::SeqCst)
                     && !QUITTING.load(Ordering::SeqCst)
                     && !native_dialog_active()
@@ -1133,7 +1437,7 @@ pub fn run() {
         .expect("error while building offveil UI")
         .run(|app, event| match event {
             RunEvent::ExitRequested { api, code, .. } => {
-                // Tray hide must not quit; only explicit quit (code Some) exits.
+                // Tray hide and idle WebView disposal must not quit; only explicit quit exits.
                 if code.is_none() {
                     api.prevent_exit();
                 }

@@ -4,12 +4,29 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"runtime/debug"
+	"sync/atomic"
+	"testing"
 
 	"github.com/erayselim/offveil/offveil-core/internal/engine"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
 	"github.com/erayselim/offveil/offveil-core/internal/splittunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/version"
 )
+
+var reclaimInFlight atomic.Bool
+
+// reclaimMemoryAsync returns temporary startup/teardown heap spikes (probes,
+// TLS handshakes, JSON parsing) to the OS without adding latency to the RPC.
+func reclaimMemoryAsync() {
+	if testing.Testing() || !reclaimInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer reclaimInFlight.Store(false)
+		debug.FreeOSMemory()
+	}()
+}
 
 // API implements ipc.Handler against the Engine.
 type API struct {
@@ -40,6 +57,7 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 			}
 		}
 		st, err := a.Eng.Start(mode)
+		reclaimMemoryAsync()
 		if err != nil {
 			return st, err
 		}
@@ -47,6 +65,7 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 
 	case "stop":
 		st, err := a.Eng.Stop()
+		reclaimMemoryAsync()
 		if err != nil {
 			return st, err
 		}
@@ -60,6 +79,7 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 			}
 		}
 		st, err := a.Eng.Start("auto")
+		reclaimMemoryAsync()
 		if err != nil {
 			return st, err
 		}
@@ -124,6 +144,7 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 
 	case "repair":
 		res, err := a.Eng.Repair()
+		reclaimMemoryAsync()
 		if err != nil {
 			return res, err
 		}

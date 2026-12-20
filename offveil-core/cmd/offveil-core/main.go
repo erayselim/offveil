@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -191,8 +192,25 @@ IPC: %s
 `, ipc.Endpoint())
 }
 
+const (
+	defaultDaemonGOGC       = 35
+	defaultDaemonMemLimitMi = 16
+)
+
+// configureDaemonMemory keeps the long-lived daemon's Go heap compact while
+// still honoring explicit GOGC / GOMEMLIMIT overrides.
+func configureDaemonMemory() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(defaultDaemonGOGC)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultDaemonMemLimitMi << 20)
+	}
+}
+
 func runService() error {
 	defer crashlog.Guard()
+	configureDaemonMemory()
 	p := appservice.NewProgram()
 	svc, err := appservice.NewService(p)
 	if err != nil {
@@ -202,6 +220,7 @@ func runService() error {
 }
 
 func runInteractive() error {
+	configureDaemonMemory()
 	p := appservice.NewProgram()
 	svc, err := appservice.NewService(p)
 	if err != nil {
