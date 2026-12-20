@@ -140,6 +140,14 @@ func (c *DoHClient) resolveFlight(ctx context.Context, key string, packed []byte
 	if !plain && err == nil && ctx.Err() == nil && f.generation == c.generation {
 		if ttl := cacheableTTL(query, response, c.poison); ttl > 0 {
 			now := time.Now()
+			c.mu.Lock()
+			c.preferred = endpoint
+			if len(c.endpoints) > 0 && endpoint == c.endpoints[0] {
+				c.retryPrimary = time.Time{}
+			} else if c.retryPrimary.IsZero() {
+				c.retryPrimary = now.Add(5 * time.Minute)
+			}
+			c.mu.Unlock()
 			if c.cache == nil {
 				c.cache = make(map[string]dohCacheEntry, 64)
 			}
@@ -187,7 +195,10 @@ func (c *DoHClient) ResetCache() {
 	c.flights = nil
 	c.queriesMu.Unlock()
 	c.mu.Lock()
-	c.preferred = ""
+	c.retryPrimary = time.Time{}
+	if len(c.endpoints) > 0 {
+		c.preferred = c.endpoints[0]
+	}
 	c.failStreak = 0
 	c.skipUntil = time.Time{}
 	c.mode = "doh"

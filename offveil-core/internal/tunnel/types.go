@@ -28,11 +28,19 @@ const (
 
 // FailSignal is reported to policy when tunnel path fails.
 type FailSignal struct {
-	Target     string    `json:"target"`
-	Class      FailClass `json:"class"`
-	ProviderID string    `json:"provider_id"`
-	Detail     string    `json:"detail,omitempty"`
-	At         time.Time `json:"at"`
+	Stages     *DirectTimings `json:"stages,omitempty"`
+	Target     string         `json:"target"`
+	Class      FailClass      `json:"class"`
+	ProviderID string         `json:"provider_id"`
+	Detail     string         `json:"detail,omitempty"`
+	At         time.Time      `json:"at"`
+}
+
+// DirectTimings separates resolver and dial latency from a delayed TLS handshake.
+type DirectTimings struct {
+	DNSMillis int64 `json:"dns_ms"`
+	TCPMillis int64 `json:"tcp_ms"`
+	TLSMillis int64 `json:"tls_ms"`
 }
 
 // Sink receives tunnel success/failure for policy / cascade.

@@ -94,6 +94,35 @@ func TestDoHCacheCopiesIDsAgesTTLAndExpires(t *testing.T) {
 	}
 }
 
+func TestPoisonDoesNotTriggerPlainLookup(t *testing.T) {
+	c := testDoHClient(t, func(_ *http.Request, q *mdns.Msg) (*mdns.Msg, error) { return dnsAnswer(q, "195.175.254.2", 30), nil })
+	var calls atomic.Int32
+	c.plainExchange = func(context.Context, *mdns.Msg) (*mdns.Msg, string, error) {
+		calls.Add(1)
+		return nil, "", errors.New("unexpected fallback")
+	}
+	_, err := c.LookupAWithFallback(context.Background(), "example.com")
+	var poisoned *PoisonError
+	if !errors.As(err, &poisoned) || calls.Load() != 0 {
+		t.Fatalf("err=%v plaintext attempts=%d", err, calls.Load())
+	}
+}
+
+func TestDoHPreferenceExpiresAndResets(t *testing.T) {
+	c := testDoHClient(t, func(_ *http.Request, q *mdns.Msg) (*mdns.Msg, error) { return dnsAnswer(q, "203.0.113.9", 30), nil })
+	c.endpoints = append(c.endpoints, "https://backup.test/dns-query")
+	c.preferred = c.endpoints[1]
+	c.retryPrimary = time.Now().Add(-time.Second)
+	if _, ep, err := c.Exchange(context.Background(), dnsQuestion("example.test", 1)); err != nil || ep != c.endpoints[0] {
+		t.Fatalf("primary not retried: %s %v", ep, err)
+	}
+	c.preferred = c.endpoints[1]
+	c.ResetCache()
+	if c.PreferredEndpoint() != c.endpoints[0] {
+		t.Fatal("new network must start with the primary provider")
+	}
+}
+
 func TestDoHCacheSeparatesDNSFlagsAndEDNS(t *testing.T) {
 	var calls atomic.Int32
 	c := testDoHClient(t, func(_ *http.Request, q *mdns.Msg) (*mdns.Msg, error) {

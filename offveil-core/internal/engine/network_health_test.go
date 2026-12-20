@@ -102,6 +102,70 @@ func TestHealthyGroupsReportProtected(t *testing.T) {
 	}
 }
 
+func TestFailedTunnelConfirmationRestoresPreviousPath(t *testing.T) {
+	e, _ := networkTestEngine(t)
+	gw := newGatewayFixture(true)
+	gw.set("chat.test|tunnel", tunnel.FailTimeout)
+	e.tun = gw
+	e.escalateGroupSession(e.sessionGeneration, "chat")
+	g := e.groupLocked("chat")
+	if !g.Unreachable || g.Path != tunnel.PathDesync || gw.GroupPaths()["chat"] != g.Path || e.tunnelConfig.GroupPaths["chat"] != g.Path {
+		t.Fatalf("failed route retained: %+v moves=%v", g, gw.Moves())
+	}
+	round(e, time.Now().Add(networkCheckInterval))
+	if !g.OK || g.Unreachable || len(gw.Moves()) != 2 {
+		t.Fatalf("previous route not rechecked: %+v", g)
+	}
+}
+
+func TestAlternatingFailuresTriggerScanWithoutImmediateTunnel(t *testing.T) {
+	e, gw := networkTestEngine(t)
+	var scans int
+	e.scanDesync = func(context.Context, desync.ScanConfig) desync.ScanResult {
+		scans++
+		return desync.ScanResult{Reason: "exhausted"}
+	}
+	now := time.Now()
+	for i := range 5 {
+		gw.set("chat.test", []tunnel.FailClass{tunnel.FailReset, tunnel.FailOK}[i%2])
+		round(e, now.Add(time.Duration(i)*networkCheckInterval))
+	}
+	if scans != 1 || len(gw.Moves()) != 0 {
+		t.Fatalf("scans=%d moves=%v", scans, gw.Moves())
+	}
+}
+
+func TestDNSOnlyInterfaceChangeRequiresRebind(t *testing.T) {
+	e, _ := networkTestEngine(t)
+	e.layer = layerDNS
+	e.captureInfo = &capture.Info{Egress: &capture.EgressInfo{Name: "Wi-Fi", IPv4: "192.168.1.2"}}
+	e.takeSnapshot = func() (*capture.Snapshot, error) {
+		return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "Ethernet", IPv4: "192.168.2.3"}}, nil
+	}
+	if e.softRebindLocked("network_change", "next") {
+		t.Fatal("kept probes bound to the old interface")
+	}
+}
+
+func TestSelectiveNetworkChangeRefreshesQUICPolicy(t *testing.T) {
+	e, _ := networkTestEngine(t)
+	e.reclassify = true
+	e.dns = offdns.NewFakeSession(offdns.Info{})
+	e.classify = func(context.Context, DirectProbe, DirectProbe, []string, []ruleset.CanaryGroup) Classification {
+		return Classification{DPI: DPIPresent, QUICFiltered: true}
+	}
+	e.startTunnel = func(cfg tunnel.Config) (tunnel.Session, error) {
+		if !cfg.QuicRejectAll {
+			t.Fatal("stale gateway policy")
+		}
+		return newGatewayFixture(false), nil
+	}
+	round(e, time.Now())
+	if e.reclassify || !e.tunnelConfig.QuicRejectAll || !e.dnsQUICDropAll {
+		t.Fatal("gateway and DNS policies diverged")
+	}
+}
+
 func TestFailingGroupScansThenEscalatesToTunnel(t *testing.T) {
 	e, gateway := networkTestEngine(t)
 	gateway.set("chat.test|desync", tunnel.FailReset)
@@ -379,7 +443,7 @@ func TestTLS12ResetEscalatesOnlyFailingGroupToTunnel(t *testing.T) {
 		t.Fatalf("TLS 1.2 failure not captured: %+v", g)
 	}
 	round(e, now.Add(networkCheckInterval))
-	if len(scans) != 1 || len(scans[0].RequiredTLS12) != 1 || scans[0].RequiredTLS12[0] != "updates.discord.com" {
+	if len(scans) != 1 || len(scans[0].RequiredTLS12) != 2 || scans[0].RequiredTLS12[0] != "updates.discord.com" || scans[0].RequiredTLS12[1] != "www.roblox.com" {
 		t.Fatalf("scan did not require TLS 1.2 host: %+v", scans)
 	}
 	foundRoblox := false

@@ -59,8 +59,8 @@ func TestClassifyNetworkQUICFilteringDetection(t *testing.T) {
 			controls,
 			groups,
 		)
-		if got.DPI != DPIPresent || !got.QUICFiltered {
-			t.Fatalf("expected DPIPresent + QUICFiltered: %+v", got)
+		if got.DPI != DPIPresent || got.QUICFiltered {
+			t.Fatalf("expected scoped QUIC fallback: %+v", got)
 		}
 	})
 
@@ -76,8 +76,8 @@ func TestClassifyNetworkQUICFilteringDetection(t *testing.T) {
 			controls,
 			groups,
 		)
-		if got.DPI != DPIPresent || !got.QUICFiltered {
-			t.Fatalf("expected global QUIC filtering from control: %+v", got)
+		if got.DPI != DPIPresent || got.QUICFiltered {
+			t.Fatalf("one failed control must not disable general QUIC: %+v", got)
 		}
 	})
 
@@ -114,7 +114,7 @@ func TestClassifyNetworkQUICFilteringDetection(t *testing.T) {
 			controls,
 			groups,
 		)
-		if got.DPI != DPIPresent || !got.QUICFiltered {
+		if got.DPI != DPIPresent || got.QUICFiltered {
 			t.Fatalf("selective canary QUIC block with healthy controls must upgrade DPIPresent: %+v", got)
 		}
 	})
@@ -280,5 +280,36 @@ func TestDNSResolverCacheFlushesOnPolicyChangesAndQUICFilteredMode(t *testing.T)
 	e.mu.Unlock()
 	if flushes.Load() != 3 {
 		t.Fatalf("redundant flush on second stopLayer1Locked: got %d", flushes.Load())
+	}
+}
+
+func TestDiscordGatewayCanTriggerTCPAtStartup(t *testing.T) {
+	probe := func(_ context.Context, host string) tunnel.FailSignal {
+		if host == "gateway.discord.gg" {
+			return tunnel.FailSignal{Class: tunnel.FailReset}
+		}
+		return tunnel.FailSignal{Class: tunnel.FailOK}
+	}
+	got := classifyNetwork(context.Background(), probe, nil, testControls, []ruleset.CanaryGroup{{ID: "discord", ProbeHosts: []string{"discord.com", "updates.discord.com", "gateway.discord.gg"}}})
+	if got.DPI != DPIPresent {
+		t.Fatalf("missed gateway reset: %+v", got)
+	}
+}
+
+func TestQUICRequiresRepeatedIndependentFailures(t *testing.T) {
+	probe := func(context.Context, string) tunnel.FailSignal { return tunnel.FailSignal{Class: tunnel.FailOK} }
+	var n atomic.Int32
+	quic := func(_ context.Context, host string) tunnel.FailSignal {
+		if host == "chat.test" || host == "news.test" || host == testControls[2] {
+			return tunnel.FailSignal{Class: tunnel.FailConfig}
+		}
+		if n.Add(1) > 2 {
+			return tunnel.FailSignal{Class: tunnel.FailOK}
+		}
+		return tunnel.FailSignal{Class: tunnel.FailTimeout}
+	}
+	got := classifyNetwork(context.Background(), probe, quic, testControls, testDoc.Canaries)
+	if got.QUICFiltered || n.Load() != 4 {
+		t.Fatalf("transient loss disabled QUIC: %+v", got)
 	}
 }

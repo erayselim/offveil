@@ -46,18 +46,25 @@ func probeDirectTLSVersion(ctx context.Context, egress string, resolve func(cont
 		sig.Class, sig.Detail = FailConfig, "resolver unavailable"
 		return sig
 	}
+	start := time.Now()
 	addr, err := resolve(ctx, host)
+	sig.Stages = &DirectTimings{DNSMillis: time.Since(start).Milliseconds()}
 	if err != nil {
 		sig.Class, sig.Detail = classifyDialErr(err), "resolve"
 		return sig
 	}
+	start = time.Now()
 	raw, err := bootstrapDialer(egress, 5*time.Second).DialContext(ctx, "tcp4", net.JoinHostPort(addr.String(), "443"))
+	sig.Stages.TCPMillis = time.Since(start).Milliseconds()
 	if err != nil {
 		sig.Class, sig.Detail = classifyDialErr(err), "dial"
 		return sig
 	}
 	defer raw.Close()
-	if err := tlsHandshake(ctx, raw, directTLSConfig(host, maxVersion)); err != nil {
+	start = time.Now()
+	err = tlsHandshake(ctx, raw, directTLSConfig(host, maxVersion))
+	sig.Stages.TLSMillis = time.Since(start).Milliseconds()
+	if err != nil {
 		sig.Class, sig.Detail = classifyDialErr(err), "tls"
 		return sig
 	}

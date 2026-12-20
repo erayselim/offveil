@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/capture"
@@ -12,6 +13,7 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/netwatch"
 	"github.com/erayselim/offveil/offveil-core/internal/power"
 	"github.com/erayselim/offveil/offveil-core/internal/probe"
+	"github.com/erayselim/offveil/offveil-core/internal/splittunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
@@ -414,6 +416,7 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 		e.resetRecoveryLocked()
 		for _, g := range e.groups {
 			g.Failures, g.Unreachable = 0, false
+			g.RecentFailures, g.RetryAfter = 0, time.Time{}
 		}
 		e.lastHealAt = time.Now().UTC()
 		e.healCount++
@@ -422,6 +425,15 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 		e.publishOperationLocked("")
 	}
 	if e.layer != layerSelective {
+		if e.captureInfo != nil && e.captureInfo.Egress != nil {
+			if e.takeSnapshot == nil {
+				return false
+			}
+			snap, err := e.takeSnapshot()
+			if err != nil || snap == nil || snap.Egress == nil || snap.Egress.Name != e.captureInfo.Egress.Name || snap.Egress.IPv4 != e.captureInfo.Egress.IPv4 {
+				return false
+			}
+		}
 		rebind("measure")
 		return true
 	}
@@ -504,7 +516,28 @@ func (e *Engine) Diagnostics() (*diag.BundleMeta, error) {
 		e.mu.Lock()
 	}
 	in := e.diagnosticsInputLocked()
+	live, ok := e.tun.(interface {
+		SplitStats(context.Context, func(string) bool) (tunnel.SplitStats, error)
+	})
+	var matcher *splittunnel.Matcher
+	var dynamic []string
+	if ok && e.protection && e.splitTracker != nil {
+		dynamic = e.splitTracker.DynamicPaths()
+		matcher, _ = splittunnel.CompileMatcher(e.splitTunnelConfigLocked(), dynamic)
+	}
 	e.mu.Unlock()
+	if matcher != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+		defer cancel()
+		in.Sidecars = maps.Clone(in.Sidecars)
+		stats, err := live.SplitStats(ctx, matcher.MatchesApp)
+		if err == nil {
+			stats.DynamicPaths = len(dynamic)
+			in.Sidecars["split_activity"] = stats
+		} else {
+			in.Sidecars["split_activity"] = map[string]bool{"available": false}
+		}
+	}
 	return writeDiagnostics(in)
 }
 
@@ -590,12 +623,18 @@ func (e *Engine) buildDiagInputLocked() diag.Input {
 	}
 	if st.DNS != nil {
 		in.Sidecars["dns"] = scrubSidecar(st.DNS)
+		if e.doh != nil {
+			in.Sidecars["doh_provider"] = e.doh.PreferredProvider()
+		}
 	}
 	if st.Desync != nil {
 		in.Sidecars["desync"] = scrubSidecar(st.Desync)
 	}
 	if st.Tunnel != nil {
 		in.Sidecars["tunnel"] = scrubSidecar(st.Tunnel)
+		if e.tun != nil && e.layer == layerSelective && e.tun.SocksAddr() == "127.0.0.1:18081" {
+			in.Sidecars["local_gateway"] = true
+		}
 	}
 	if e.tunnelFallback != nil {
 		in.Sidecars["tunnel_fallback"] = scrubSidecar(e.tunnelFallback)

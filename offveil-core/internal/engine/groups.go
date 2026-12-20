@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -34,6 +35,8 @@ type groupState struct {
 	OK              bool
 	Checked         bool
 	Failures        int
+	RecentFailures  uint8
+	RetryAfter      time.Time
 	Unreachable     bool
 	CheckedAt       string
 	LastScan        time.Time
@@ -43,18 +46,19 @@ type groupState struct {
 // GroupHealth is the exported group view. IDs and labels come from the
 // signed ruleset; no user destination is ever listed.
 type GroupHealth struct {
-	ID          string `json:"id"`
-	Label       string `json:"label,omitempty"`
-	Kind        string `json:"kind"`
-	Path        string `json:"path"`
-	Healthy     bool   `json:"healthy"`
-	Checked     bool   `json:"checked"`
-	Unreachable bool   `json:"unreachable,omitempty"`
-	Class       string `json:"class,omitempty"`
-	FailedHost  string `json:"failed_host,omitempty"`
-	TLS12Class  string `json:"tls12_class,omitempty"`
-	HRRClass    string `json:"hrr_class,omitempty"`
-	CheckedAt   string `json:"checked_at,omitempty"`
+	ID             string `json:"id"`
+	Label          string `json:"label,omitempty"`
+	Kind           string `json:"kind"`
+	Path           string `json:"path"`
+	RecentFailures int    `json:"recent_failures,omitempty"`
+	Healthy        bool   `json:"healthy"`
+	Checked        bool   `json:"checked"`
+	Unreachable    bool   `json:"unreachable,omitempty"`
+	Class          string `json:"class,omitempty"`
+	FailedHost     string `json:"failed_host,omitempty"`
+	TLS12Class     string `json:"tls12_class,omitempty"`
+	HRRClass       string `json:"hrr_class,omitempty"`
+	CheckedAt      string `json:"checked_at,omitempty"`
 }
 
 type groupProbeTarget struct {
@@ -134,18 +138,19 @@ func (e *Engine) groupHealthLocked() []GroupHealth {
 			path = "direct"
 		}
 		out = append(out, GroupHealth{
-			ID:          g.ID,
-			Label:       g.Label,
-			Kind:        g.Kind,
-			Path:        path,
-			Healthy:     g.OK,
-			Checked:     g.Checked,
-			Unreachable: g.Unreachable,
-			Class:       g.Class,
-			FailedHost:  g.FailedHost,
-			TLS12Class:  g.TLS12Class,
-			HRRClass:    g.HRRClass,
-			CheckedAt:   g.CheckedAt,
+			ID:             g.ID,
+			Label:          g.Label,
+			Kind:           g.Kind,
+			Path:           path,
+			Healthy:        g.OK,
+			RecentFailures: bits.OnesCount8(g.RecentFailures),
+			Checked:        g.Checked,
+			Unreachable:    g.Unreachable,
+			Class:          g.Class,
+			FailedHost:     g.FailedHost,
+			TLS12Class:     g.TLS12Class,
+			HRRClass:       g.HRRClass,
+			CheckedAt:      g.CheckedAt,
 		})
 	}
 	return out
@@ -336,13 +341,21 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		return
 	}
 	res := probeGroup(session, target)
+	// The provider's neutral checks do not guarantee this group works.
+	// Restore the previous route and keep probing it during the cooldown.
+	path := tunnel.PathTunnel
+	if res.Class != tunnel.FailOK {
+		if live, ok := session.(tunnel.SelectiveSession); ok && live.SetGroupPath(ctx, id, tunnel.PathDesync) == nil {
+			path = tunnel.PathDesync
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.groupWork = false
 	if !e.currentSessionLocked(generation) || e.tun != session {
 		return
 	}
-	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = tunnel.PathTunnel, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
+	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = path, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
 	g.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()
@@ -353,6 +366,7 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_tunneled", Target: id})
 	} else {
 		g.OK, g.Unreachable = false, true
+		g.RetryAfter = time.Now().Add(layerRetryInterval)
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_unreachable", Target: id, Class: string(res.Class)})
 	}
 	e.refreshNetworkStatusLocked()
@@ -363,6 +377,7 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 // previous configuration if the new one cannot attach. Caller holds mu.
 func (e *Engine) rebuildGatewayLocked(next tunnel.Config) bool {
 	previous := e.tunnelConfig
+	e.stopSplitTrackerLocked()
 	e.strategySwitching = true
 	e.publishOperationLocked("transport_recovery")
 	defer func() { e.strategySwitching = false }()

@@ -3,6 +3,7 @@ package dns
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -42,12 +43,13 @@ type DoHClient struct {
 	client    *http.Client
 	poison    *PoisonSet
 
-	mu         sync.Mutex
-	poisoned   int
-	failStreak int
-	skipUntil  time.Time
-	mode       string // doh | plain_skip | recovering
-	preferred  string // last successful endpoint; fallbacks remain available
+	mu           sync.Mutex
+	poisoned     int
+	failStreak   int
+	skipUntil    time.Time
+	mode         string // doh | plain_skip | recovering
+	retryPrimary time.Time
+	preferred    string // last successful endpoint; fallbacks remain available
 
 	queriesMu     sync.Mutex
 	cache         map[string]dohCacheEntry
@@ -180,6 +182,10 @@ func (c *DoHClient) exchange(ctx context.Context, packed []byte) (*mdns.Msg, str
 		}(ep)
 	}
 	c.mu.Lock()
+	if len(c.endpoints) > 0 && !c.retryPrimary.IsZero() && !time.Now().Before(c.retryPrimary) {
+		c.preferred = c.endpoints[0]
+		c.retryPrimary = time.Time{}
+	}
 	preferred := c.preferred
 	c.mu.Unlock()
 	var fallbacks []string
@@ -225,9 +231,6 @@ func (c *DoHClient) exchange(ctx context.Context, packed []byte) (*mdns.Msg, str
 			}
 			cancel() // stop siblings
 			c.noteSuccess()
-			c.mu.Lock()
-			c.preferred = r.ep
-			c.mu.Unlock()
 			return r.resp, r.ep, nil
 		}
 	}
@@ -321,6 +324,10 @@ func (c *DoHClient) LookupAWithFallback(ctx context.Context, host string) ([]net
 	if err == nil {
 		return addrs, nil
 	}
+	var poison *PoisonError
+	if errors.As(err, &poison) || ctx.Err() != nil {
+		return nil, err
+	}
 	slog.Warn("doh: lookup failed, trying plain UDP DNS", "host", host, "err", err)
 
 	msg := new(mdns.Msg)
@@ -401,4 +408,18 @@ func (c *DoHClient) SupportsHTTP3(ctx context.Context, host string) (bool, error
 		}
 	}
 	return false, nil
+}
+
+// PreferredProvider reports a fixed label, never a custom resolver URL.
+func (c *DoHClient) PreferredProvider() string {
+	switch c.PreferredEndpoint() {
+	case defaultDoHEndpoints[0], defaultDoHEndpoints[1]:
+		return "google"
+	case defaultDoHEndpoints[2]:
+		return "quad9"
+	case defaultDoHEndpoints[3], defaultDoHEndpoints[4]:
+		return "cloudflare"
+	default:
+		return "other"
+	}
 }

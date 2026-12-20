@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -243,21 +244,20 @@ func TestStrategyRecoveryDirectScanThenLivePassThroughVerification(t *testing.T)
 		if len(scanIDs) == 0 {
 			t.Fatal("expected direct scan trials")
 		}
-		for _, id := range scanIDs {
-			if desync.IsPassThrough(desync.Strategy{ID: id}) {
-				t.Fatalf("scan trial used +pass wrapper: %s", id)
-			}
-		}
 		wantDeployed := wantBare + desync.PassThroughSuffix
+		if !slices.Contains(scanIDs, wantBare) || !slices.Contains(scanIDs, wantDeployed) {
+			t.Fatalf("missing bare or wrapped preflight: %v", scanIDs)
+		}
 		if len(liveIDs) != 1 || liveIDs[0] != wantDeployed || e.desyncConfig.Strategy.ID != wantDeployed {
 			t.Fatalf("expected live helper verified with +pass: liveIDs=%v active=%s", liveIDs, e.desyncConfig.Strategy.ID)
 		}
 	})
 
-	t.Run("rolls back when live +pass helper fails", func(t *testing.T) {
+	t.Run("keeps live helper when wrapped preflight fails", func(t *testing.T) {
 		e, _ := localRecoveryEngine(t)
 		e.scanDesync = desync.Scan
 		original := e.desyncConfig.Strategy
+		live := e.des
 		wantBare := "ruleset:direct-only"
 		snap := *e.rulesetSnap
 		snap.Doc.Strategies = []ruleset.StrategySpec{
@@ -279,7 +279,7 @@ func TestStrategyRecoveryDirectScanThenLivePassThroughVerification(t *testing.T)
 		}
 
 		e.recoverDesyncStrategySession(e.sessionGeneration, "chat")
-		if e.des.StrategyID() != original.ID || e.desyncConfig.Strategy.ID != original.ID {
+		if e.des != live || e.des.StrategyID() != original.ID || e.desyncConfig.Strategy.ID != original.ID {
 			t.Fatalf("expected rollback to %s when live +pass failed, got %s", original.ID, e.des.StrategyID())
 		}
 		if g := e.groupLocked("chat"); g.Failures != groupFailureThreshold {
