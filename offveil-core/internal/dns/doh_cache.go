@@ -82,7 +82,7 @@ func (c *DoHClient) exchangeShared(ctx context.Context, msg *mdns.Msg, plain boo
 		key = "plain:" + string(packed)
 		budget = plainUDPBudget
 	}
-	now := time.Now()
+	now := c.now()
 	c.queriesMu.Lock()
 	if cached, ok := c.cache[key]; !plain && ok {
 		if now.Before(cached.expires) {

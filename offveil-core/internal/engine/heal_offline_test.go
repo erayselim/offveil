@@ -172,3 +172,50 @@ func TestPowerResumeStaysAliveWhenStillOfflineAndRecoversLater(t *testing.T) {
 		t.Fatalf("expected deferred heal to complete on reconnect (heal.Count=1), got %+v", heal)
 	}
 }
+
+func TestOperationSnapshotPreservesConcreteTypes(t *testing.T) {
+	netFn := func(context.Context) netinfo.Info {
+		return netinfo.Info{ASN: "47524", Fingerprint: "fp-wifi-home"}
+	}
+	snapFn := func() (*capture.Snapshot, error) {
+		return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.168.1.50"}}, nil
+	}
+	startCap := func(capture.Config) (capture.Session, error) {
+		return capture.NewFakeSession(capture.Info{AdapterName: capture.AdapterName, Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.168.1.50"}}), nil
+	}
+
+	eng := offlineHealTestEngine(t, netFn, snapFn, startCap)
+	if _, err := eng.Start("auto"); err != nil {
+		t.Fatal(err)
+	}
+	eng.HandleExpandQueryForTest("example.com")
+
+	// Publish a snapshot and hold e.mu so Status() must take the lock-free
+	// operationSnapshot.statusCopy() path.
+	eng.mu.Lock()
+	eng.publishOperationLocked("")
+	st := eng.Status()
+	eng.mu.Unlock()
+
+	if _, ok := st.Heal.(*HealInfo); !ok {
+		t.Fatalf("snapshot Heal type=%T, want *HealInfo", st.Heal)
+	}
+	if _, ok := st.Network.(*NetworkHealth); !ok {
+		t.Fatalf("snapshot Network type=%T, want *NetworkHealth", st.Network)
+	}
+	if _, ok := st.DNS.(*offdns.Info); !ok {
+		t.Fatalf("snapshot DNS type=%T, want *dns.Info", st.DNS)
+	}
+	if _, ok := st.Capture.(*capture.Info); !ok {
+		t.Fatalf("snapshot Capture type=%T, want *capture.Info", st.Capture)
+	}
+	if _, ok := st.Desync.(*desync.Info); !ok {
+		t.Fatalf("snapshot Desync type=%T, want *desync.Info", st.Desync)
+	}
+	if _, ok := st.Tunnel.(*tunnel.Info); !ok {
+		t.Fatalf("snapshot Tunnel type=%T, want *tunnel.Info", st.Tunnel)
+	}
+	if _, ok := st.Expand.(*ExpandInfo); !ok {
+		t.Fatalf("snapshot Expand type=%T, want *ExpandInfo", st.Expand)
+	}
+}

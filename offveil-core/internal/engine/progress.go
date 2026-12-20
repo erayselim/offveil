@@ -4,8 +4,13 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/erayselim/offveil/offveil-core/internal/capture"
+	"github.com/erayselim/offveil/offveil-core/internal/desync"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
+	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
+	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
+	"github.com/erayselim/offveil/offveil-core/internal/udp"
 )
 
 // Serialized copies cannot alias mutable session state. Readers never call
@@ -13,6 +18,18 @@ import (
 type operationSnapshot struct {
 	status []byte
 	diag   []byte
+}
+
+type typedStatusFields struct {
+	Capture *capture.Info  `json:"capture,omitempty"`
+	DNS     *offdns.Info   `json:"dns,omitempty"`
+	Desync  *desync.Info   `json:"desync,omitempty"`
+	Tunnel  *tunnel.Info   `json:"tunnel,omitempty"`
+	Ruleset map[string]any `json:"ruleset,omitempty"`
+	Expand  *ExpandInfo    `json:"expand,omitempty"`
+	UDP     *udp.Info      `json:"udp,omitempty"`
+	Network *NetworkHealth `json:"network,omitempty"`
+	Heal    *HealInfo      `json:"heal,omitempty"`
 }
 
 func (e *Engine) publishOperationLocked(stage string) {
@@ -31,6 +48,36 @@ func (e *Engine) publishOperationLocked(stage string) {
 func (s *operationSnapshot) statusCopy() *ipc.Status {
 	var st ipc.Status
 	_ = json.Unmarshal(s.status, &st) // Stored only after successful encoding.
+	var typed typedStatusFields
+	if err := json.Unmarshal(s.status, &typed); err == nil {
+		if typed.Capture != nil {
+			st.Capture = typed.Capture
+		}
+		if typed.DNS != nil {
+			st.DNS = typed.DNS
+		}
+		if typed.Desync != nil {
+			st.Desync = typed.Desync
+		}
+		if typed.Tunnel != nil {
+			st.Tunnel = typed.Tunnel
+		}
+		if typed.Ruleset != nil {
+			st.Ruleset = typed.Ruleset
+		}
+		if typed.Expand != nil {
+			st.Expand = typed.Expand
+		}
+		if typed.UDP != nil {
+			st.UDP = *typed.UDP
+		}
+		if typed.Network != nil {
+			st.Network = typed.Network
+		}
+		if typed.Heal != nil {
+			st.Heal = typed.Heal
+		}
+	}
 	return &st
 }
 
