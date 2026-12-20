@@ -22,13 +22,14 @@ const (
 
 // Network reasons the UI distinguishes. Only "broken" ones set state=degraded.
 const (
-	ReasonOffline        = "offline"
-	ReasonDNSOnly        = "dns_only_fallback"
-	ReasonDesyncFallback = "desync_fallback"
-	ReasonGroup          = "group_unreachable"
-	ReasonRecovering     = "recovering"
-	ReasonComponent      = "component_unavailable"
-	ReasonDNSUnavailable = "dns_unavailable"
+	ReasonOffline          = "offline"
+	ReasonDNSOnly          = "dns_only_fallback"
+	ReasonDesyncFallback   = "desync_fallback"
+	ReasonDNSPlainFallback = "dns_plain_fallback"
+	ReasonGroup            = "group_unreachable"
+	ReasonRecovering       = "recovering"
+	ReasonComponent        = "component_unavailable"
+	ReasonDNSUnavailable   = "dns_unavailable"
 )
 
 // LayerStatus shows each protection layer separately.
@@ -99,6 +100,23 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	}
 	if e.dnsInfo != nil && !e.dnsInfo.StubUp {
 		network.Layers.DNS = "down"
+	} else if e.dnsPlainFallbackLocked() {
+		network.Layers.DNS = "plain_fallback"
+		if !e.dnsPlainFallbackLogged {
+			e.dnsPlainFallbackLogged = true
+			e.recordFailureLocked(diag.Failure{
+				Component: "dns",
+				Event:     "plain_fallback",
+				Class:     e.dnsInfo.LastErrorClass,
+			})
+		}
+	} else if e.dnsPlainFallbackLogged && e.dnsInfo != nil && e.dnsInfo.StubUp && e.dnsInfo.DoHMode == "doh" {
+		e.dnsPlainFallbackLogged = false
+		e.recordFailureLocked(diag.Failure{
+			Component: "dns",
+			Event:     "encrypted_restored",
+			Reason:    e.dnsInfo.Transport,
+		})
 	}
 	switch e.layer {
 	case layerSelective:
@@ -162,6 +180,9 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	case e.persistentUnreachableLocked():
 		network.Reason = ReasonGroup
 		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
+	case e.dnsPlainFallbackLocked():
+		network.Reason = ReasonDNSPlainFallback
+		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
 	default:
 		e.state, e.summary, e.lastError = StateActive, "Açık", nil
 	}
@@ -172,6 +193,10 @@ func (e *Engine) refreshNetworkStatusLocked() {
 			e.targets[i].Outcome = "failed"
 		}
 	}
+}
+
+func (e *Engine) dnsPlainFallbackLocked() bool {
+	return e.dnsInfo != nil && e.dnsInfo.StubUp && e.dnsInfo.DoHMode == "plain_skip"
 }
 
 func (e *Engine) persistentUnreachableLocked() bool {

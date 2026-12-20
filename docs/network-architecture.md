@@ -20,10 +20,19 @@ flowchart TD
 
 ## Layers
 
-**DNS.** Every lookup goes to the local stub. Each new network starts with Google, whose EDNS Client Subnet support can
-help CDNs select a nearby node. Other providers race after 150 ms. A successful
-fallback gets priority for up to five minutes before the primary is tried again.
-A known censorship answer cannot trigger a plaintext retry.
+**DNS.** Every lookup goes to the local stub. Each new network starts with
+Google, whose EDNS Client Subnet support can help CDNs select a nearby node.
+Primary DoH providers (`8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `149.112.112.112`,
+`1.1.1.1`, `1.0.0.1`) race after 150 ms. If primary DoH fails or stalls, core
+escalates to pinned-IP alternative DoH resolvers (Control D unfiltered, DNS.SB,
+Wikimedia DNS, AdGuard unfiltered) and then DoT (TCP/853) before falling back
+to unencrypted UDP as a last resort. All bootstrap resolver IPs stay outside
+TUN capture. A working encrypted fallback gets priority for up to five minutes
+before the primary is retried. If every encrypted tier fails, a circuit breaker
+uses unencrypted UDP temporarily, marks DNS status as limited, and probes
+encrypted recovery in the background with exponential backoff (60 s to 5 min)
+without blocking user queries. A known censorship answer cannot trigger a
+plaintext retry.
 
 **Measurement.** Core opens a certificate-verified TLS connection to each canary
 group's first host, the Discord Gateway when listed, the first TLS 1.2 target
@@ -122,7 +131,7 @@ failures retain the ten-minute backoff.
 | State | When |
 | --- | --- |
 | Açık / Protected | All layers up, persistent groups open |
-| Sınırlı / Limited | TCP layer could not start (DNS stays on), helper fell back to `tls_record_fragment`, or a persistent group opens on no path |
+| Sınırlı / Limited | TCP layer could not start (DNS stays on), helper fell back to `tls_record_fragment`, encrypted DNS fell back temporarily to unencrypted UDP, or a persistent group opens on no path |
 | Bağlantı yok / No connection | Controls fail on the physical interface |
 | Yeniden bağlanıyor / Reconnecting | A component restarts or a heal is running |
 | Bozuldu / Broken | DNS stub stopped, or recovery gave up |

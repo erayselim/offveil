@@ -166,10 +166,11 @@ type Engine struct {
 	attachTook       string
 	lastRebuildFail  time.Time
 
-	dnsIPv4Only         bool
-	dnsQUICDropAll      bool
-	dnsQUICDropSuffixes []string
-	dnsQUICDropExcept   []string
+	dnsIPv4Only            bool
+	dnsQUICDropAll         bool
+	dnsQUICDropSuffixes    []string
+	dnsQUICDropExcept      []string
+	dnsPlainFallbackLogged bool
 
 	forceLayer    func() bool
 	classify      ClassifyFunc
@@ -357,6 +358,7 @@ func (e *Engine) stopLocked() (*ipc.Status, *ipc.RPCError) {
 	e.doh = nil
 	e.cap, e.dns, e.des, e.tun, e.job = nil, nil, nil, nil, nil
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
+	e.dnsPlainFallbackLogged = false
 	e.expandSeen = nil
 	e.targets = networkTargets("none", false)
 	e.networkCheck = nil
@@ -429,6 +431,7 @@ func (e *Engine) CrashCleanup(reason string) {
 	e.desyncInfo = nil
 	e.tunnelInfo = nil
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
+	e.dnsPlainFallbackLogged = false
 	e.lastProbe = nil
 	e.doh = nil
 	e.state = StateStopped

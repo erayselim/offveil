@@ -69,6 +69,8 @@ pub struct Status {
     #[serde(default)]
     pub network: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_tunnel: Option<SplitTunnelSummary>,
 }
 
@@ -116,6 +118,7 @@ impl Status {
             health: None,
             tunnel: None,
             network: None,
+            dns: None,
             split_tunnel: None,
         }
     }
@@ -534,7 +537,34 @@ mod tests {
         assert!(output.get("transition").is_none());
         let stopped = serde_json::to_value(Status::stopped()).unwrap();
         assert!(stopped.get("transition").is_none());
+        assert!(stopped.get("dns").is_none());
         assert!(stopped.get("split_tunnel").is_none());
+    }
+
+    #[test]
+    fn status_bridge_preserves_dns_fallback_state() {
+        let input = serde_json::json!({
+            "state": "active",
+            "protection": true,
+            "summary": "Sınırlı koruma",
+            "dns": {
+                "doh_mode": "plain_skip",
+                "transport": "plain",
+                "plain_fallbacks": 3
+            },
+            "network": {
+                "mode": "selective",
+                "coverage": "dns_web_desync",
+                "healthy": false,
+                "reason": "dns_plain_fallback",
+                "layers": { "dns": "plain_fallback", "tcp": "up", "tunnel": "off" }
+            }
+        });
+        let status: Status = serde_json::from_value(input).unwrap();
+        let output = serde_json::to_value(status).unwrap();
+        assert_eq!(output["dns"]["doh_mode"], "plain_skip");
+        assert_eq!(output["dns"]["transport"], "plain");
+        assert_eq!(output["network"]["reason"], "dns_plain_fallback");
     }
 
     #[test]

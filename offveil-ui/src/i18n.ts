@@ -5,6 +5,7 @@ export type Messages = {
   protectedHint: string;
   limited: string;
   limitedHint: string;
+  dnsPlainFallbackHint: string;
   offline: string;
   offlineHint: string;
   notProtected: string;
@@ -120,6 +121,7 @@ const tr: Messages = {
   protectedHint: "Bağlantınız korunuyor.",
   limited: "Sınırlı koruma",
   limitedHint: "DNS koruması açık. Bazı servislere bağlantı deneniyor.",
+  dnsPlainFallbackHint: "Şifreli DNS’e ulaşılamıyor; geçici olarak şifresiz DNS kullanılıyor.",
   offline: "Bağlantı yok",
   offlineHint: "İnternet bağlantısı kesildi. Bağlantı gelince koruma devam eder.",
   notProtected: "Koruma kapalı",
@@ -235,6 +237,7 @@ const en: Messages = {
   protectedHint: "Your connection is protected.",
   limited: "Limited protection",
   limitedHint: "DNS protection is on. Still trying to reach some blocked services.",
+  dnsPlainFallbackHint: "Encrypted DNS is unreachable; using unencrypted DNS temporarily.",
   offline: "No connection",
   offlineHint: "No internet connection. Protection resumes when you're back online.",
   notProtected: "Not protected",

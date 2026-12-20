@@ -18,12 +18,19 @@ export type NetworkStatus = {
   groups?: NetworkGroup[] | null;
 };
 
+export type DnsStatus = {
+  doh_mode?: string;
+  transport?: string;
+  plain_fallbacks?: number;
+};
+
 type ConnectionStatus = {
   state: string;
   transition?: string;
   protection: boolean;
   last_error?: string | null;
   network?: NetworkStatus | null;
+  dns?: DnsStatus | null;
   tunnel?: { retry_hint?: boolean; up?: boolean } | null;
 };
 
@@ -33,7 +40,13 @@ export type ConnectionState =
 
 // Protection works but does not cover everything. The last entry is the
 // 1.0.4 beta core's local fallback, kept for mixed-version installs.
-const LIMITED_REASONS = new Set(["dns_only_fallback", "desync_fallback", "group_unreachable", "remote_transport_unavailable"]);
+const LIMITED_REASONS = new Set([
+  "dns_only_fallback",
+  "desync_fallback",
+  "dns_plain_fallback",
+  "group_unreachable",
+  "remote_transport_unavailable",
+]);
 
 export function connectionState(status: ConnectionStatus | null): ConnectionState {
   if (status?.transition === "network_heal") return "reconnecting";
@@ -49,6 +62,16 @@ export function connectionState(status: ConnectionStatus | null): ConnectionStat
   if (isOfflineStatus(status)) return "offline";
   if (isLimitedStatus(status)) return "limited";
   return status?.protection ? "protected" : "off";
+}
+
+export function isPlainDnsFallback(status: ConnectionStatus | null): boolean {
+  return Boolean(
+    status?.protection &&
+      !status.last_error &&
+      (status.network?.reason === "dns_plain_fallback" ||
+        status.network?.layers?.dns === "plain_fallback" ||
+        status.dns?.doh_mode === "plain_skip"),
+  );
 }
 
 export function isLimitedStatus(status: ConnectionStatus | null): boolean {
