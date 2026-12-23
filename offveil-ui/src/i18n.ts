@@ -6,6 +6,11 @@ export type Messages = {
   limited: string;
   limitedHint: string;
   dnsPlainFallbackHint: string;
+  dnsNotSteeredHint: string;
+  dnsPolicyHint: string;
+  vpnHint: string;
+  vpnDnsHint: string;
+  dnsPortBusyHint: string;
   offline: string;
   offlineHint: string;
   notProtected: string;
@@ -18,6 +23,8 @@ export type Messages = {
   starting: string;
   reconnecting: string;
   reconnectingHint: string;
+  searching: string;
+  searchingHint: string;
   disconnecting: string;
   refresh: string;
   refreshing: string;
@@ -26,6 +33,7 @@ export type Messages = {
   diagnosticsSaving: string;
   autostart: string;
   autoconnect: string;
+  notifications: string;
   toggleOn: string;
   toggleOff: string;
   show: string;
@@ -49,6 +57,11 @@ export type Messages = {
   appIconSystem: string;
   autostartHint: string;
   autoconnectHint: string;
+  notificationsHint: string;
+  fullProtection: string;
+  fullProtectionHint: string;
+  fullProtectionBusy: string;
+  notificationsBlocked: string;
   connectionTestOff: string;
   settings: string;
   back: string;
@@ -122,6 +135,11 @@ const tr: Messages = {
   limited: "Sınırlı koruma",
   limitedHint: "DNS koruması açık. Bazı servislere bağlantı deneniyor.",
   dnsPlainFallbackHint: "Şifreli DNS’e ulaşılamıyor; geçici olarak şifresiz DNS kullanılıyor.",
+  dnsNotSteeredHint: "Sistem DNS’i offveil’i kullanmıyor. Bazı siteler açılmayabilir.",
+  dnsPolicyHint: "Grup ilkesi DNS ayarını geçersiz kılıyor. Bazı siteler açılmayabilir.",
+  vpnHint: "VPN açık. Trafiğiniz VPN’den çıksın diye yalnızca DNS koruması çalışıyor.",
+  vpnDnsHint: "VPN açık ve kendi DNS’ini kullanıyor. Koruma, VPN kapanınca kendiliğinden döner.",
+  dnsPortBusyHint: "DNS portunu {app} kullanıyor. O programı kapatıp yeniden deneyin.",
   offline: "Bağlantı yok",
   offlineHint: "İnternet bağlantısı kesildi. Bağlantı gelince koruma devam eder.",
   notProtected: "Koruma kapalı",
@@ -134,6 +152,8 @@ const tr: Messages = {
   starting: "Bağlanıyor…",
   reconnecting: "Yeniden bağlanıyor…",
   reconnectingHint: "Bağlantı yenileniyor, koruma kontrol ediliyor.",
+  searching: "Yeni yol deneniyor…",
+  searchingHint: "Koruma açık. Açılmayan siteler için başka bir yol aranıyor.",
   disconnecting: "Bağlantı kesiliyor…",
   refresh: "Yenile",
   refreshing: "Yenileniyor…",
@@ -142,6 +162,7 @@ const tr: Messages = {
   diagnosticsSaving: "Destek dosyası hazırlanıyor…",
   autostart: "Başlangıçta çalıştır",
   autoconnect: "Otomatik bağlan",
+  notifications: "Bildirimler",
   toggleOn: "Korumayı kapat",
   toggleOff: "Korumayı aç",
   show: "Göster",
@@ -165,6 +186,11 @@ const tr: Messages = {
   appIconSystem: "Sistem",
   autostartHint: "Bilgisayar açıldığında uygulama otomatik başlar.",
   autoconnectHint: "Uygulama açıldığında korumayı otomatik başlatır.",
+  notificationsHint: "Koruma kapanırsa veya sınırlı kalırsa haber verir.",
+  fullProtection: "Engel algılamayı atla",
+  fullProtectionHint: "Kapalı kalması önerilir. Açıkken engel bulunmasa da web trafiğini işler, daha çok işlemci ve bellek kullanır. Bazı siteler açılmıyorsa deneyin.",
+  fullProtectionBusy: "Uygulanıyor…",
+  notificationsBlocked: "Sistem Ayarları’nda offveil bildirimleri kapalı.",
   connectionTestOff: "Önce korumayı açın.",
   settings: "Ayarlar",
   back: "Geri",
@@ -238,6 +264,11 @@ const en: Messages = {
   limited: "Limited protection",
   limitedHint: "DNS protection is on. Still trying to reach some blocked services.",
   dnsPlainFallbackHint: "Encrypted DNS is unreachable; using unencrypted DNS temporarily.",
+  dnsNotSteeredHint: "System DNS isn’t using offveil. Some sites may not open.",
+  dnsPolicyHint: "Group Policy overrides the DNS setting. Some sites may not open.",
+  vpnHint: "A VPN is on. Only DNS protection runs, so your traffic stays inside the VPN.",
+  vpnDnsHint: "A VPN is on and uses its own DNS. Protection returns by itself when the VPN disconnects.",
+  dnsPortBusyHint: "{app} is using the DNS port. Close it and try again.",
   offline: "No connection",
   offlineHint: "No internet connection. Protection resumes when you're back online.",
   notProtected: "Not protected",
@@ -250,6 +281,8 @@ const en: Messages = {
   starting: "Connecting…",
   reconnecting: "Reconnecting…",
   reconnectingHint: "Restoring connection and checking protection.",
+  searching: "Trying another path…",
+  searchingHint: "Protection is on. Looking for another way to open blocked sites.",
   disconnecting: "Disconnecting…",
   refresh: "Refresh",
   refreshing: "Refreshing…",
@@ -258,6 +291,7 @@ const en: Messages = {
   diagnosticsSaving: "Preparing support file…",
   autostart: "Launch at startup",
   autoconnect: "Auto-connect",
+  notifications: "Notifications",
   toggleOn: "Turn protection off",
   toggleOff: "Turn protection on",
   show: "Show",
@@ -281,6 +315,11 @@ const en: Messages = {
   appIconSystem: "System",
   autostartHint: "Launch automatically when your computer starts.",
   autoconnectHint: "Turn protection on when the app starts.",
+  notificationsHint: "Tell me when protection goes off or stays limited.",
+  fullProtection: "Skip block detection",
+  fullProtectionHint: "Best left off. When on, it processes web traffic even if no blocking is found, using more CPU and memory. Try it if some sites don’t open.",
+  fullProtectionBusy: "Applying…",
+  notificationsBlocked: "offveil notifications are off in System Settings.",
   connectionTestOff: "Turn protection on first.",
   settings: "Settings",
   back: "Back",

@@ -52,6 +52,9 @@ pub struct Status {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
+    /// Protection was lost and the core will not retry by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_failed: bool,
     pub protection: bool,
     pub summary: String,
     #[serde(default)]
@@ -109,6 +112,7 @@ impl Status {
         Self {
             state: "stopped".into(),
             transition: None,
+            recovery_failed: false,
             protection: false,
             summary: String::new(),
             outbound_hint: None,
@@ -329,6 +333,42 @@ pub fn dial_path() -> std::path::PathBuf {
     std::path::PathBuf::from(DARWIN_ROOT_SOCKET)
 }
 
+/// Whether protection is supposed to be on, also while the core is down. The
+/// core sets this mark on start and clears it on every intended stop; see
+/// offveil-core/internal/resume.
+#[cfg(windows)]
+pub fn protection_wanted() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+    };
+    let path: Vec<u16> = r"SOFTWARE\offveil-core-resume"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut key = std::ptr::null_mut();
+    // SAFETY: path is NUL-terminated and key is closed when it was opened.
+    unsafe {
+        let found = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) == 0;
+        if found {
+            RegCloseKey(key);
+        }
+        found
+    }
+}
+
+/// The file may outlive a reboot; callers only use it for protection they saw
+/// running themselves.
+#[cfg(not(windows))]
+pub fn protection_wanted() -> bool {
+    std::path::Path::new("/Library/Application Support/offveil/resume.json").is_file()
+}
+
 /// True when core is down / unreachable (not a business-logic RPC error).
 pub fn is_unreachable(err: &str) -> bool {
     err.contains("pipe not found")
@@ -493,11 +533,26 @@ pub fn split_tunnel_set(cfg: &SplitTunnelConfig) -> Result<SplitTunnelConfig, St
         "split_tunnel_set",
         Some(params),
         CallOpts {
-            timeout: Duration::from_secs(if cfg!(unix) { 45 } else { 30 }),
+            // A change waits for a running gateway recovery before it applies.
+            timeout: Duration::from_secs(if cfg!(unix) { 120 } else { 75 }),
             busy_retries: 20,
         },
     )?;
     serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Choose between automatic layers and always running the TCP layer.
+pub fn full_protection_set(enabled: bool) -> Result<(), String> {
+    call_with(
+        "full_protection_set",
+        Some(serde_json::json!({ "enabled": enabled })),
+        CallOpts {
+            // A live change measures the line or starts the gateway first.
+            timeout: Duration::from_secs(if cfg!(unix) { 120 } else { 75 }),
+            busy_retries: 20,
+        },
+    )
+    .map(|_| ())
 }
 
 /// Stop protection if needed, then ask the demand-start service to exit (UI quit).

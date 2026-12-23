@@ -8,6 +8,13 @@ const WHITE: &[u8] = include_bytes!("../icons/tray-light.png");
 const BLACK: &[u8] = include_bytes!("../icons/tray-dark.png");
 
 static FOLLOW_SYSTEM: AtomicBool = AtomicBool::new(true);
+static ATTENTION: AtomicBool = AtomicBool::new(false);
+
+const DOT_COLOR: [u8; 3] = [245, 158, 11];
+// Relative to the icon size, so the dot stays readable at 16 px.
+const DOT_CENTER: f32 = 0.76;
+const DOT_RADIUS: f32 = 0.2;
+const DOT_GAP: f32 = 0.08;
 
 pub fn image() -> tauri::Result<Image<'static>> {
     let bytes = if !FOLLOW_SYSTEM.load(Ordering::SeqCst) {
@@ -17,7 +24,41 @@ pub fn image() -> tauri::Result<Image<'static>> {
     } else {
         BLACK
     };
-    Image::from_bytes(bytes)
+    let icon = Image::from_bytes(bytes)?;
+    if !ATTENTION.load(Ordering::SeqCst) {
+        return Ok(icon);
+    }
+    Ok(with_dot(&icon))
+}
+
+/// Adds a warning dot. The transparent gap around it keeps it apart from every
+/// icon color, and from the logo in macOS templates, where only alpha counts.
+fn with_dot(icon: &Image) -> Image<'static> {
+    let (width, height) = (icon.width(), icon.height());
+    let size = width.min(height) as f32;
+    let mut rgba = icon.rgba().to_vec();
+    for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        let x = (index as u32 % width) as f32 + 0.5 - DOT_CENTER * width as f32;
+        let y = (index as u32 / width) as f32 + 0.5 - DOT_CENTER * height as f32;
+        let distance = x.hypot(y);
+        // One pixel wide edges, blended by coverage.
+        let dot = (DOT_RADIUS * size + 0.5 - distance).clamp(0.0, 1.0);
+        let logo = (distance - (DOT_RADIUS + DOT_GAP) * size + 0.5).clamp(0.0, 1.0);
+        if dot > 0.0 {
+            pixel[..3].copy_from_slice(&DOT_COLOR);
+            pixel[3] = (dot * 255.0).round() as u8;
+        } else {
+            pixel[3] = (f32::from(pixel[3]) * logo).round() as u8;
+        }
+    }
+    Image::new_owned(rgba, width, height)
+}
+
+pub fn set_attention(app: &AppHandle, on: bool) -> Result<(), String> {
+    if ATTENTION.swap(on, Ordering::SeqCst) == on {
+        return Ok(());
+    }
+    refresh(app)
 }
 
 pub fn is_template() -> bool {
@@ -157,6 +198,27 @@ mod windows_theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_dot_is_visible_on_every_icon() {
+        for bytes in [GREEN, BLACK, WHITE] {
+            let plain = Image::from_bytes(bytes).unwrap();
+            let marked = with_dot(&plain);
+            let at = |image: &Image, x: f32, y: f32| {
+                let (w, h) = (image.width(), image.height());
+                let (x, y) = ((x * w as f32) as u32, (y * h as f32) as u32);
+                let start = ((y * w + x) * 4) as usize;
+                <[u8; 4]>::try_from(&image.rgba()[start..start + 4]).unwrap()
+            };
+            let [r, g, b] = DOT_COLOR;
+            assert_eq!(at(&marked, DOT_CENTER, DOT_CENTER), [r, g, b, 255]);
+            let gap = DOT_CENTER - DOT_RADIUS - DOT_GAP / 2.0;
+            assert!(at(&marked, gap, DOT_CENTER)[3] < 128, "gap must separate");
+            // The logo away from the dot is untouched.
+            let row = (marked.width() * 4 * (marked.height() / 3)) as usize;
+            assert_eq!(marked.rgba()[..row], plain.rgba()[..row]);
+        }
+    }
 
     #[test]
     fn monochrome_icons_are_transparent_masks() {

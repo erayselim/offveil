@@ -1287,7 +1287,7 @@
   color: var(--foreground);
 }
 
-/* Scroll fade — Skiper UI skiper87 (Gustav Ekerot / Gur__vi)
+/* Scroll fade: Skiper UI skiper87 (Gustav Ekerot / Gur__vi)
    https://skiper-ui.com/v1/skiper87 */
 @supports (animation-timeline: scroll()) {
   @property --ft {

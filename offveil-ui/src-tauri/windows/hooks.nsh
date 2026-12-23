@@ -1,4 +1,4 @@
-; offveil NSIS hooks — service + TUN lifecycle.
+; offveil NSIS hooks: service + TUN lifecycle.
 ; Tauri only closes the UI process; offveil-core is a Windows service.
 
 ; Catch-all NRPT leftover (Name=".") blackholes all DNS if the stub is gone.
@@ -34,7 +34,13 @@
   ; AU may StartService without UAC so login auto-connect can bring the demand-start
   ; service up. Same trust model as the named pipe (Authenticated Users → SYSTEM).
   nsExec::ExecToLog "sc.exe sdset offveil-core $\"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRRC;;;AU)$\""
-  ; Quoted path is required — unquoted Program Files paths never launch.
+  ; Notifications open this protocol when clicked: the second instance only asks
+  ; the running one to show its panel.
+  DetailPrint "offveil: registering the notification click"
+  WriteRegStr HKLM "Software\Classes\offveil" "" "URL:offveil"
+  WriteRegStr HKLM "Software\Classes\offveil" "URL Protocol" ""
+  WriteRegStr HKLM "Software\Classes\offveil\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  ; Quoted path is required: unquoted Program Files paths never launch.
   ; HKCU so the installing user gets autostart without a second instance from HKLM.
   ; perMachine installs run under `SetShellVarContext all`, where $APPDATA resolves
   ; to C:\ProgramData; switch to `current` to read the user's Roaming marker.
@@ -73,6 +79,7 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    DeleteRegKey HKLM "Software\Classes\offveil"
     DetailPrint "offveil: removing login autostart"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "offveil-ui"

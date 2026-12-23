@@ -36,7 +36,7 @@ type ConnectionStatus = {
 
 export type ConnectionState =
   | "off" | "connecting" | "reconnecting" | "disconnecting"
-  | "limited" | "offline" | "protected" | "broken";
+  | "searching" | "limited" | "offline" | "protected" | "broken";
 
 // Protection works but does not cover everything. The last entry is the
 // 1.0.4 beta core's local fallback, kept for mixed-version installs.
@@ -44,6 +44,10 @@ const LIMITED_REASONS = new Set([
   "dns_only_fallback",
   "desync_fallback",
   "dns_plain_fallback",
+  "dns_not_steered",
+  "dns_policy_override",
+  "vpn_active",
+  "vpn_dns",
   "group_unreachable",
   "remote_transport_unavailable",
 ]);
@@ -60,8 +64,15 @@ export function connectionState(status: ConnectionStatus | null): ConnectionStat
   if (status?.state === "stopping") return "disconnecting";
   if (isBrokenStatus(status)) return "broken";
   if (isOfflineStatus(status)) return "offline";
+  // Protection stays on while core looks for a way to open a blocked group.
+  if (status?.protection && status.transition === "path_search") return "searching";
   if (isLimitedStatus(status)) return "limited";
   return status?.protection ? "protected" : "off";
+}
+
+// Core names the program that keeps it from starting on the DNS port.
+export function dnsPortHolder(error: string | null | undefined): string | null {
+  return /\bport \d+ is in use by (.+)$/.exec(error ?? "")?.[1] ?? null;
 }
 
 export function isPlainDnsFallback(status: ConnectionStatus | null): boolean {
