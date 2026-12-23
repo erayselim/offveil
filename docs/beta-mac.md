@@ -23,7 +23,7 @@ Use **Settings → Check for Updates** inside the app. Updates are verified with
 
 ### Gatekeeper / "unidentified developer"
 
-An unidentified-developer warning is expected on an ad-hoc build. A "damaged app" or malware warning is not — note the exact wording if you report an issue.
+An unidentified-developer warning is expected on an ad-hoc build. A "damaged app" or malware warning is not. Note the exact wording if you report an issue.
 
 You can check the installed bundle's signature and quarantine flag:
 

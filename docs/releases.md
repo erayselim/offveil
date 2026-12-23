@@ -18,8 +18,8 @@ upstream source archive, covered by the same checksum file as the installers.
 
 The Windows job verifies the updater signatures before executing installers
 on its disposable runner. It checks a clean install, payload/license files,
-demand-start service and versioned IPC, then upgrades from v1.0.3 and checks
-again. It does not enable protection or modify a developer's machine.
+demand-start service and versioned IPC, then upgrades from v1.0.3, v1.1.0 and
+v1.1.1-beta.4 and checks again. It does not enable protection or modify a developer's machine.
 
 Update the version in package.json/package-lock.json, Cargo.toml/Cargo.lock,
 tauri.conf.json, the core version and both localized whats-new files. Run

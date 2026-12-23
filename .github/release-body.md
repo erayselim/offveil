@@ -5,7 +5,7 @@ Already on `1.0.x` or a `1.1.0` beta? Update directly inside the app via **Setti
 ### What's new in {{VERSION}}
 
 - **Layered protection:** Measures what your network actually blocks before turning on extra layers. Unfiltered traffic, games, and downloads stay on your normal connection.
-- **Per-app split tunneling:** Choose **All**, **Only selected**, or **Exclude** from the home screen. Add installed or running apps — child processes are covered automatically and list changes apply without dropping your connection.
+- **Per-app split tunneling:** Choose **All**, **Only selected**, or **Exclude** from the home screen. Add installed or running apps; child processes are covered automatically and list changes apply without dropping your connection.
 - **Faster and lighter:** Quicker startup and connect times, smaller install size, lower memory usage, and better local DNS caching.
 - **Stronger handling on strict networks:** Improved TLS 1.2 and QUIC handling, built-in fragment fallback when ByeDPI can't run, and a handshake fallback for networks that throttle WireGuard.
 - **macOS stability:** Higher file-descriptor limits and smoother recovery after sleep/wake.

@@ -16,7 +16,7 @@ References: [Apple launchd design](https://developer.apple.com/library/archive/d
 
 ## Compatible desynchronization
 
-ByeDPI is built from pinned `v0.17.3`. Its `DESYNC_DISORDER` and `DESYNC_DISOOB` cases call `setttl(sfd, 1)` internally. Merely omitting `--ttl` does not remove TTL manipulation. In addition, that version compiles `--timeout` only with `TIMEOUT_SUPPORT`, which its Darwin build lacks: passing the option prevents the process from starting. The Mac strategy uses split, TLS record splitting and OOB; incompatible cached strategies are rejected. Windows strategies are independent. CI invokes the actual sidecar with every native argument set before packaging, in addition to the real protection test.
+ByeDPI is built from pinned `v0.17.3`. Its `DESYNC_DISORDER` and `DESYNC_DISOOB` cases call `setttl(sfd, 1)` internally. Merely omitting `--ttl` does not remove TTL manipulation. In addition, that version compiles `--timeout` only with `TIMEOUT_SUPPORT`, which its Darwin build lacks: passing the option prevents the process from starting; `byedpi-darwin-timeout.patch` adds that support, and the first-response timer comes from `byedpi-response-timeout.patch`, shared with Windows and limited to TLS. The Mac strategy uses split, TLS record splitting and OOB; incompatible cached strategies are rejected. Windows strategies are independent. CI invokes the actual sidecar with every native argument set before packaging, in addition to the real protection test.
 
 References: [pinned ByeDPI source](https://github.com/hufrea/byedpi/blob/v0.17.3/desync.c), [upstream macOS discussion](https://github.com/hufrea/byedpi/issues/17), [sing-box TUN and loop-prevention requirements](https://sing-box.sagernet.org/configuration/inbound/tun/).
 
@@ -30,7 +30,9 @@ The TUN stack, split-default capture, desynchronization rules, QUIC policy and s
 
 Bootstrap and the live DNS stub share a DoH client and connection pool. Identical in-flight wire questions are combined without combining different DNS flags or EDNS options. Each waiter retains its own response ID, private response copy and cancellation. Once no waiters remain, upstream work is cancelled. The bounded positive-answer cache holds at most 256 entries of at most 4096 bytes for the shortest record TTL, capped at 60 seconds. Cache hits age record TTLs; HTTP Age is also deducted. Empty, negative, truncated, failed and known poisoned answers are not cached. Network-change and resume handling clear cached answers and resolver preference, and old in-flight responses cannot refill the new network's cache. Shutdown closes idle HTTPS connections.
 
-Cold DoH queries race all providers. Once a provider succeeds, it gets a 150 ms head start; failure starts the fallback race immediately, and a slow response also triggers the race. The overall two-second DoH budget, poison checks, circuit breaker and plain-DNS fallback remain in place.
+Cold DoH queries race all providers. Once a provider succeeds, it gets a 150 ms head start; failure starts the fallback race immediately, and a slow response also triggers the race. Encrypted DNS gets 2.1 seconds plus a second try of 0.4 seconds next to the plain query; poison checks, the circuit breaker and the plain-DNS fallback remain in place.
+
+Local names use the servers from the DNS undo record and the DHCP lease (`ipconfig getoption`), because `networksetup` has replaced the live values with the stub. The stub stays on `127.0.0.1`: macOS configures no other loopback address. This path is compiled but has not been tried on a Mac yet.
 
 The UI polls every 2.5 seconds while visible and every 30 seconds while hidden. Revealing the window refreshes immediately. Requests never overlap, timers resume only after completion, and cleanup removes native listeners even when their registration completes late. The daemon keeps protection independent of the window. Network and power watchers retain their existing behavior in this optimization pass.
 

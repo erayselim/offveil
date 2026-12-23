@@ -10,6 +10,7 @@ If the OS blocks the installer, see the [Windows security guide](antivirus.md) o
 
 - Clean install and upgrade over an existing installation.
 - Toggle protection on, off, and back on; check that normal browsing keeps working.
+- A full-tunnel VPN of your own while offveil is on: sites open and traffic stays in the VPN.
 - Services filtered on your ISP (for example Discord text/voice/media and DNS-blocked sites).
 - Per-app split tunneling (**All**, **Only selected**, **Exclude**) and live list edits.
 - Network changes (Wi-Fi / hotspot switch) and sleep/wake recovery.
