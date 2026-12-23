@@ -150,6 +150,9 @@ func (c *Child) Running() bool {
 	}
 }
 
+// Wait returns once the process has exited.
+func (c *Child) Wait() { <-c.done }
+
 func (c *Child) PID() int {
 	if c == nil {
 		return 0

@@ -26,9 +26,9 @@ func endpoint() string { return DialPath() }
 
 // SocketPath is where this process binds.
 //
-//	OFFVEIL_IPC_SOCK  — explicit override (CI / tests)
-//	root              — /var/run/offveil/core.sock
-//	interactive       — $TMPDIR/offveil-<uid>/core.sock
+//	OFFVEIL_IPC_SOCK   explicit override (CI / tests)
+//	root               /var/run/offveil/core.sock
+//	interactive        $TMPDIR/offveil-<uid>/core.sock
 func SocketPath() string {
 	if p := strings.TrimSpace(os.Getenv("OFFVEIL_IPC_SOCK")); p != "" {
 		return p

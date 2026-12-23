@@ -3,7 +3,7 @@
 //! Windows: HKCU Run with a quoted command (tauri-plugin-autostart 0.5 writes
 //! an unquoted path, so `C:\Program Files\offveil\` never starts).
 //! Darwin: `~/Library/LaunchAgents/com.offveil.app.plist` (RunAtLoad, no
-//! KeepAlive). Product default is on — same as Windows.
+//! KeepAlive). Product default is on, same as Windows.
 
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};

@@ -3,6 +3,7 @@ package desync
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -67,6 +68,31 @@ func PassThroughFirst(s Strategy) Strategy {
 	}
 	args := append(append(globals, "--auto", autoTriggers), groups...)
 	return Strategy{ID: s.ID + PassThroughSuffix, Args: args, Note: "pass-through first; " + s.Note}
+}
+
+// tryFirstForHosts puts s in front of the pass-through group for TLS to hosts
+// (and their subdomains), so destinations measured as blocked do not wait for
+// the untouched attempt to fail. Everything else still starts untouched. The
+// blocked hosts keep an untouched attempt as their last resort.
+func tryFirstForHosts(s Strategy, hosts []string) Strategy {
+	if !IsPassThrough(s) || len(hosts) == 0 {
+		return s
+	}
+	start := slices.Index(s.Args, "--auto")
+	globals, chain := s.Args[:start], s.Args[start:]
+	limit := []string{"--proto", "tls", "--hosts", ":" + strings.Join(hosts, " ")}
+	args := slices.Concat(globals, limit)
+	// chain starts with the "--auto" that closes the empty group.
+	for i := 2; i < len(chain); i++ {
+		args = append(args, chain[i])
+		if chain[i] == "--auto" {
+			i++
+			args = append(append(args, chain[i]), limit...)
+		}
+	}
+	args = append(append(args, "--auto", autoTriggers), limit...)
+	s.Args = append(append(args, "--auto", "none"), chain...)
+	return s
 }
 
 // StripPassThrough removes the wrapper added by PassThroughFirst so cached

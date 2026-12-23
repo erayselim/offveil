@@ -8,6 +8,7 @@ func newNRPTGuard(string, []string) (*nrptGuard, error) { return &nrptGuard{}, n
 
 func (g *nrptGuard) Close() error { return nil }
 
-func NRPTPresent() bool   { return false }
-func RemoveNRPT() error   { return nil }
-func FlushResolverCache() {}
+func NRPTPresent() bool       { return false }
+func nrptPolicyPresent() bool { return false }
+func RemoveNRPT() error       { return nil }
+func FlushResolverCache()     {}

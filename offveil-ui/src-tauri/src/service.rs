@@ -320,7 +320,7 @@ fn start_scm() -> Result<(), String> {
 }
 
 pub fn probe() -> BootstrapInfo {
-    // Fast path first — must return in <<1s when core is down.
+    // Fast path first: must return in <<1s when core is down.
     let pipe_ok = core_ipc::is_reachable();
     let installed = service_installed();
     let core_path = resolve_core_path().map(|p| p.display().to_string());

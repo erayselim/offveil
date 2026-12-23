@@ -58,11 +58,11 @@ find_sidecar() {
 SING_BOX="$(find_sidecar sing-box || true)"
 CIADPI="$(find_sidecar ciadpi || true)"
 if [[ -z "$SING_BOX" ]]; then
-  echo "Missing sing-box — run offveil-core/scripts/fetch-sing-box-darwin-arm64.sh" >&2
+  echo "Missing sing-box: run offveil-core/scripts/fetch-sing-box-darwin-arm64.sh" >&2
   exit 1
 fi
 if [[ -z "$CIADPI" ]]; then
-  echo "Missing ciadpi — run offveil-core/scripts/build-byedpi-darwin.sh" >&2
+  echo "Missing ciadpi: run offveil-core/scripts/build-byedpi-darwin.sh" >&2
   exit 1
 fi
 

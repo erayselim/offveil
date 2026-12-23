@@ -44,6 +44,7 @@ fi
 # upstream commit. Never silently build without it: utun must not capture ciadpi.
 git apply --check "${ROOT}/patches/byedpi-darwin-bind-interface.patch"
 git apply "${ROOT}/patches/byedpi-darwin-bind-interface.patch"
+# Its timer type is declared by byedpi-response-timeout.patch below.
 git apply --check "${ROOT}/patches/byedpi-darwin-accept.patch"
 git apply "${ROOT}/patches/byedpi-darwin-accept.patch"
 git apply --check "${ROOT}/patches/byedpi-darwin-poll-fd.patch"
@@ -56,6 +57,8 @@ git apply --check "${ROOT}/patches/byedpi-hrr-clienthello.patch"
 git apply "${ROOT}/patches/byedpi-hrr-clienthello.patch"
 git apply --check "${ROOT}/patches/byedpi-restore-timeout.patch"
 git apply "${ROOT}/patches/byedpi-restore-timeout.patch"
+git apply --check "${ROOT}/patches/byedpi-response-timeout.patch"
+git apply "${ROOT}/patches/byedpi-response-timeout.patch"
 
 make
 if [[ ! -f ./ciadpi ]]; then

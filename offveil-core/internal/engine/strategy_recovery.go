@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 
@@ -10,41 +12,98 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
-func (e *Engine) strategyScopeLocked() string {
-	return "network-v5|" + e.policy.ASN() + "|" + e.policy.Fingerprint() + "|tls"
-}
-
-func (e *Engine) strategyFingerprintScopeLocked() string {
-	fp := e.policy.Fingerprint()
-	if !knownFingerprint(fp) {
+// lineIDLocked names the physical line by its gateway. Unlike the fingerprint
+// it survives a new DHCP lease and a rotated IPv6 address. Empty when unknown.
+func (e *Engine) lineIDLocked() string {
+	if e.captureInfo == nil || e.captureInfo.Egress == nil || e.captureInfo.Egress.Gateway == "" {
 		return ""
 	}
-	return "network-v5|fp|" + fp + "|tls"
+	sum := sha256.Sum256([]byte(e.captureInfo.Egress.Gateway))
+	return hex.EncodeToString(sum[:8])
+}
+
+// strategyScopeLocked is the cache key of the current line.
+func (e *Engine) strategyScopeLocked() string {
+	return "line-v1|" + e.policy.ASN() + "|" + e.lineIDLocked()
+}
+
+// strategyScopesLocked lists the cache keys that apply now, best first. Only
+// a key with both provider and gateway is this line. The others hold what last
+// worked at the same provider, or behind the same gateway address while the
+// provider is unknown. Those are a first guess, not a learned result.
+func (e *Engine) strategyScopesLocked() []string {
+	asn, line := e.policy.ASN(), e.lineIDLocked()
+	switch {
+	case asn != "unknown" && line != "":
+		return []string{e.strategyScopeLocked(), "asn-v1|" + asn}
+	case asn != "unknown":
+		return []string{"asn-v1|" + asn}
+	case line != "":
+		return []string{"gateway-v1|" + line}
+	}
+	return nil
 }
 
 func (e *Engine) lookupCachedStrategyLocked() (desync.Strategy, bool) {
 	if e.strategyStore == nil {
 		return desync.Strategy{}, false
 	}
-	if cached, found := e.strategyStore.Lookup(e.strategyScopeLocked()); found && desync.UsableOnOS(cached) {
-		return cached, true
-	}
-	if fpScope := e.strategyFingerprintScopeLocked(); fpScope != "" {
-		if cached, found := e.strategyStore.Lookup(fpScope); found && desync.UsableOnOS(cached) {
+	for _, scope := range e.strategyScopesLocked() {
+		if cached, found := e.strategyStore.Lookup(scope); found && desync.UsableOnOS(cached) {
 			return cached, true
 		}
 	}
 	return desync.Strategy{}, false
 }
 
+// saveCachedStrategyLocked stores a strategy that has just been seen working
+// on the current line.
 func (e *Engine) saveCachedStrategyLocked(strategy desync.Strategy, reason string) {
 	if e.strategyStore == nil {
 		return
 	}
+	scopes := e.strategyScopesLocked()
+	if line := e.lineIDLocked(); len(scopes) == 2 {
+		scopes = append(scopes, "gateway-v1|"+line)
+	}
 	base := strategyForCache(strategy)
-	_ = e.strategyStore.Put(e.strategyScopeLocked(), base, reason)
-	if fpScope := e.strategyFingerprintScopeLocked(); fpScope != "" {
-		_ = e.strategyStore.Put(fpScope, base, reason)
+	for _, scope := range scopes {
+		_ = e.strategyStore.Put(scope, base, reason)
+	}
+}
+
+// confirmStrategyLocked adopts a strategy taken from another line once it
+// opens every checked group that this line blocks.
+func (e *Engine) confirmStrategyLocked(helper desync.Session, results map[string]groupProbeResult) {
+	// Until the line is measured again, the list of blocked groups is an old one.
+	if e.strategyStore == nil || e.classification == nil || e.reclassify || e.desyncFallback || e.desyncConfig == nil || helper == nil || e.des != helper {
+		return
+	}
+	base := strategyForCache(e.desyncConfig.Strategy)
+	if base.ID == desync.NativeSafeStrategy().ID {
+		return // the default needs no learning
+	}
+	scopes := e.strategyScopesLocked()
+	if len(scopes) == 0 {
+		return
+	}
+	if known, ok := e.strategyStore.Lookup(scopes[0]); ok && known.ID == base.ID {
+		return
+	}
+	proven := false
+	for _, check := range e.classification.Checks {
+		g := e.groupLocked(check.Group)
+		if g == nil || g.Path != tunnel.PathDesync || !filtered(check.Class) {
+			continue
+		}
+		res, checked := results[g.ID]
+		if checked && res.Class != tunnel.FailOK {
+			return
+		}
+		proven = proven || checked
+	}
+	if proven {
+		e.saveCachedStrategyLocked(base, "confirmed")
 	}
 }
 
@@ -146,7 +205,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	g := e.groupLocked(groupID)
 	if !e.currentSessionLocked(generation) || g == nil || e.strategySwitching || e.layer != layerSelective || e.desyncScan != nil ||
 		e.desyncConfig == nil || e.des == nil || e.tun == nil || !e.tun.Info().Up {
-		e.groupWork = false
+		e.endGroupWorkLocked(generation)
 		e.mu.Unlock()
 		return
 	}
@@ -171,7 +230,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 			}
 		}
 	}
-	original, dataplane, cfg := e.des, e.tun, *e.desyncConfig
+	original, dataplane, cfg, line := e.des, e.tun, *e.desyncConfig, e.lineIDLocked()
 	ctx, start, scan := e.sessionContextLocked(), e.startDesync, e.scanDesync
 	if start == nil {
 		start = desync.Start
@@ -194,15 +253,14 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	})
 	e.mu.Lock()
 	finish := func() {
-		e.groupWork = false
-		e.publishOperationLocked("")
+		e.endGroupWorkLocked(generation)
 		e.mu.Unlock()
 	}
 	if !e.currentSessionLocked(generation) || e.desyncScan != pending {
 		finish()
 		return
 	}
-	if ctx.Err() != nil || e.des != original || e.tun != dataplane || e.strategySwitching || e.layer != layerSelective {
+	if ctx.Err() != nil || e.des != original || e.tun != dataplane || e.strategySwitching || e.layer != layerSelective || e.lineIDLocked() != line {
 		e.desyncScan = nil
 		finish()
 		return
@@ -213,16 +271,18 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	}
 	e.recordFailureLocked(diag.Failure{Component: "desync", Event: "strategy_scan", Reason: result.Reason, Target: groupID})
 	if !result.OK || !desync.UsableOnOS(result.Strategy) || len(result.Strategy.Args) == 0 {
-		// Leave the group failing; the next round escalates it to the tunnel.
+		// Leave the group failing; one more look escalates it to the tunnel.
 		g.Failures = groupFailureThreshold
 		e.desyncScan = nil
+		e.recheckLocked(time.Now())
 		finish()
 		return
 	}
 	e.strategySwitching = true
 	e.publishOperationLocked("desync_verify")
 	if err := original.Close(); err != nil {
-		e.desyncScan.OK, e.desyncScan.Reason, e.strategySwitching = false, "cleanup_failed", false
+		e.desyncScan.OK, e.desyncScan.Reason = false, "cleanup_failed"
+		e.endSwitchLocked()
 		finish()
 		return
 	}
@@ -250,7 +310,10 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	}
 	e.mu.Lock()
 	if !e.currentSessionLocked(generation) || ctx.Err() != nil || e.tun != dataplane {
-		e.groupWork, e.strategySwitching = false, false
+		if e.currentSessionLocked(generation) { // a newer session owns its own switch
+			e.endSwitchLocked()
+			e.endGroupWorkLocked(generation)
+		}
 		e.mu.Unlock()
 		if next != nil {
 			_ = next.Close()
@@ -264,7 +327,8 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		e.saveCachedStrategyLocked(winner.Strategy, "canary:"+groupID)
 		g.OK, g.Failures, g.Unreachable = true, 0, false
 		g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = string(gatewayCheck.Class), "", "", string(gatewayCheck.TLS12Class), string(gatewayCheck.HRRClass)
-		e.strategySwitching, e.desyncScan = false, nil
+		e.desyncScan = nil
+		e.endSwitchLocked()
 		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "strategy_recovered", Strategy: winner.Strategy.ID, Target: groupID})
 		e.refreshNetworkStatusLocked()
 		finish()
@@ -279,14 +343,18 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 	restored, restoreErr := start(cfg)
 	e.mu.Lock()
 	if !e.currentSessionLocked(generation) || ctx.Err() != nil || e.tun != dataplane {
-		e.groupWork, e.strategySwitching = false, false
+		if e.currentSessionLocked(generation) { // a newer session owns its own switch
+			e.endSwitchLocked()
+			e.endGroupWorkLocked(generation)
+		}
 		e.mu.Unlock()
 		if restored != nil {
 			_ = restored.Close()
 		}
 		return
 	}
-	e.des, e.strategySwitching = restored, false
+	e.des = restored
+	e.endSwitchLocked()
 	if restored != nil {
 		info := restored.Info()
 		e.desyncInfo = &info
@@ -295,6 +363,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "rollback_failed"})
 	}
 	g.Failures, e.desyncScan = groupFailureThreshold, nil
+	e.recheckLocked(time.Now())
 	e.refreshNetworkStatusLocked()
 	finish()
 }

@@ -14,7 +14,7 @@ adhoc_sign() {
   codesign --force -s - "$path"
 }
 
-# copy_replace SRC DST — new inode, then ad-hoc sign DST.
+# copy_replace SRC DST: new inode, then ad-hoc sign DST.
 copy_replace_sign() {
   local src="$1"
   local dst="$2"

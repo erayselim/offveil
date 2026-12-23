@@ -8,7 +8,7 @@ import (
 )
 
 func TestPlainDNSFallbackMarksLimitedAndRecovers(t *testing.T) {
-	eng := New(cleanup.NewRegistry())
+	eng := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	eng.protection = true
 	eng.layer = layerDNS
 	eng.dnsInfo = &offdns.Info{

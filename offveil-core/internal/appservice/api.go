@@ -167,6 +167,17 @@ func (a *API) Handle(method string, params map[string]any) (any, *ipc.RPCError) 
 		}
 		return splitTunnelToIPC(saved), nil
 
+	case "full_protection_set":
+		enabled, ok := params["enabled"].(bool)
+		if !ok {
+			return nil, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "full_protection_set needs enabled: true or false"}
+		}
+		if err := a.Eng.SetFullProtection(enabled); err != nil {
+			return nil, &ipc.RPCError{Code: ipc.CodeEngineFailed, Message: err.Error()}
+		}
+		reclaimMemoryAsync()
+		return map[string]any{"enabled": enabled}, nil
+
 	default:
 		return nil, &ipc.RPCError{Code: ipc.CodeBadRequest, Message: "unknown method: " + method}
 	}

@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -20,6 +21,12 @@ type session struct {
 	nrpt                  *nrptGuard
 	restorePendingOnClose bool
 	listen                string
+
+	system      systemSteering
+	steering    atomic.Value // string
+	cancelCheck context.CancelFunc
+	vpn         bool // a full-tunnel VPN of another program is connected
+	closed      bool
 
 	serving atomic.Bool
 	errCh   chan error
@@ -43,11 +50,20 @@ func Start(cfg Config) (Session, error) {
 		poison = client.Poison()
 	}
 	stub := NewStub(client, poison)
+	stub.lan = &localNames{read: readLANAdapters, protected: normalizeSuffixes(cfg.PublicSuffixes)}
+	if cfg.lan != nil {
+		stub.lan.read = cfg.lan
+	}
 	if cfg.OnQuery != nil {
 		stub.SetQueryObserver(cfg.OnQuery)
 	}
 
-	udp, tcp, err := stub.Listen(cfg.ListenAddr)
+	// From here on ListenAddr is the address in use. The system rule, its check,
+	// the gateway and a later restart all take it from here.
+	var udp net.PacketConn
+	var tcp net.Listener
+	var err error
+	cfg.ListenAddr, udp, tcp, err = stub.listenLoopback(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -57,8 +73,13 @@ func Start(cfg Config) (Session, error) {
 		client: client,
 		stub:   stub,
 		listen: cfg.ListenAddr,
+		system: osSteering(),
 		errCh:  make(chan error, 1),
 	}
+	if cfg.system != nil {
+		s.system = *cfg.system
+	}
+	s.steering.Store("")
 
 	s.serving.Store(true)
 	go func() {
@@ -109,26 +130,31 @@ func Start(cfg Config) (Session, error) {
 	}
 
 	if len(cfg.NRPTSuffixes) > 0 {
-		n, err := newNRPTGuard(cfg.ListenAddr, cfg.NRPTSuffixes)
-		if err != nil && NRPTPresent() {
+		n, err := s.system.apply(cfg.ListenAddr, cfg.NRPTSuffixes)
+		if err != nil && s.system.present() {
 			// A prior crash or partial stop left a pending DNS undo snapshot.
 			// Restore it first so we can capture the real DNS cleanly instead of
 			// starting with s.nrpt == nil and blackholing DNS on Stop.
-			if rerr := RemoveNRPT(); rerr == nil {
-				n, err = newNRPTGuard(cfg.ListenAddr, cfg.NRPTSuffixes)
+			if rerr := s.system.remove(); rerr == nil {
+				n, err = s.system.apply(cfg.ListenAddr, cfg.NRPTSuffixes)
 			} else {
 				slog.Warn("dns: pending restore cleanup before apply failed", "err", rerr)
 			}
 		}
 		if err != nil {
 			slog.Warn("dns: NRPT apply failed (stub still up; ISP DNS may poison queries)", "err", err)
-			if NRPTPresent() {
+			s.steering.Store(SteeringFailed)
+			if s.system.present() {
 				// System DNS is still steered to our stub from a prior session;
 				// make sure Close() attempts restoration instead of stranding it.
 				s.restorePendingOnClose = true
 			}
 		} else {
 			s.nrpt = n
+			if n.applied {
+				s.steering.Store(SteeringChecking)
+				s.startCheckLocked(s.checkSteering) // nobody else has the session yet
+			}
 		}
 	}
 
@@ -174,6 +200,7 @@ func (s *session) Info() Info {
 		StubUp:         s.serving.Load(),
 		LeakGuard:      s.guard != nil,
 		NRPT:           s.nrpt != nil && s.nrpt.applied,
+		Steering:       s.steering.Load().(string),
 		PoisonHits:     s.client.PoisonHits(),
 		PreferredDoH:   s.client.PreferredEndpoint(),
 		IPv4Only:       s.stub.IPv4Only(),
@@ -187,9 +214,25 @@ func (s *session) Info() Info {
 	}
 }
 
+func (s *session) startCheckLocked(check func(context.Context)) {
+	s.stopCheckLocked()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelCheck = cancel
+	go check(ctx)
+}
+
+func (s *session) stopCheckLocked() {
+	if s.cancelCheck != nil {
+		s.cancelCheck()
+		s.cancelCheck = nil
+	}
+}
+
 func (s *session) Close() error {
 	defer s.client.Close()
 	s.mu.Lock()
+	s.closed = true
+	s.stopCheckLocked()
 	guard := s.guard
 	s.guard = nil
 	nrpt := s.nrpt
@@ -205,7 +248,7 @@ func (s *session) Close() error {
 			first = err
 		}
 	} else if restorePending {
-		if err := RemoveNRPT(); err != nil {
+		if err := s.system.remove(); err != nil {
 			first = err
 		}
 	}
@@ -228,6 +271,8 @@ func (s *session) Close() error {
 func (s *session) CloseWithoutSystemRestore() error {
 	defer s.client.Close()
 	s.mu.Lock()
+	s.closed = true
+	s.stopCheckLocked()
 	s.guard = nil
 	s.nrpt = nil
 	s.restorePendingOnClose = false
@@ -266,6 +311,14 @@ func (f *FakeSession) Info() Info {
 	return info
 }
 func (f *FakeSession) Client() *DoHClient { return f.client }
+
+// OpenCircuit puts the client into its plain DNS pause.
+func (f *FakeSession) OpenCircuit() {
+	c := f.client
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.skipUntil, c.mode = c.now().Add(dohSkipMaxCooldown), "plain_skip"
+}
 
 // SetIPv4Only records the requested AAAA policy for assertions.
 func (f *FakeSession) SetIPv4Only(on bool) { f.ipv4Only.Store(on) }

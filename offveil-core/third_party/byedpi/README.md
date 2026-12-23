@@ -8,7 +8,8 @@ under `patches/`.
 |--|--|
 | Version | 0.17.3 (patched) |
 | Commit | `7efde1b1296eaaa187b70e951894dde17527489c` |
-| Windows patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch`, `byedpi-restore-timeout.patch` |
+| Windows patches | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch`, `byedpi-restore-timeout.patch`, `byedpi-response-timeout.patch` |
+| Windows SHA-256 | `e35b07130c445b95b4f8939395c7407b378733a6048bb0f067e1a7ec2732ab8d` (MSYS2 gcc 14.2.0; other compilers differ) |
 | Binary | `ciadpi.exe` (Windows) / `ciadpi` (macOS) |
 
 Core starts it as a Job Object child on `127.0.0.1:18080`.
@@ -26,16 +27,32 @@ behind an empty first group (`--auto-mode 1 --cache-ttl 300 --auto torst,ssl_err
 `internal/desync/chain.go`): an unfiltered connection is relayed as is, and the
 strategy applies only after a reset, timeout or missing ServerHello.
 
+`--timeout 3` covers two cases. The socket option ends a connection whose data
+is never acknowledged. `byedpi-response-timeout.patch` adds a timer for a peer
+that acknowledges the ClientHello and then stays silent. It runs from the
+ClientHello to the first reply byte, for TLS only, since a slow HTTP answer is
+normal. The last group keeps waiting instead of closing, so a server with a
+slow handshake still opens. If it never answers, the cached choice is dropped
+when the client gives up. After a reset, HTTP requests other than GET, HEAD and
+OPTIONS are not sent again; the next connection uses the strategy instead. The
+patch also gives Windows a 64-bit monotonic clock; the upstream one overflows
+`long`, and timers never expire while the proxy is busy.
+
+Groups measured as blocked on the current line (`Config.BlockedHosts`) get the
+strategy on their first attempt through `--proto tls --hosts`, with an untouched
+attempt as last resort. The same process serves both, so there is no second helper.
+
 When a canary group stays closed, a background `Scan` tries the built-in
-candidates plus signed ruleset candidates (tlsrec / split / disorder / fake with
-TTL 3–6 / OOB) with a 32-second budget, two isolated helpers and six to ten seconds per trial within the total budget.
-After setup, the timeout patch restores the socket's previous retransmission
-timeout when available. This keeps the short setup timeout out of bulk transfers. A candidate must open that group's canary and keep two of
-three neutral controls working, then pass again through the real helper and
-the gateway. Only that verified winner is stored under the network identity
-in `%ProgramData%\offveil\desync\desync-strategies.json`
-(`OFFVEIL_DESYNC_CACHE` override). Ruleset candidates are limited to an
-allowlist of ByeDPI flags.
+candidates plus signed ruleset candidates (tlsrec / split / disorder / fake
+with TTL 3 to 6 / OOB) with a 32-second budget, two isolated helpers and six to
+ten seconds per trial within the total budget. After setup, the timeout patch
+restores the socket's previous retransmission timeout when available. This
+keeps the short setup timeout out of bulk transfers. A candidate must open that
+group's canary and keep two of three neutral controls working, then pass again
+through the real helper and the gateway. Only that verified winner is stored
+under the network identity in
+`%ProgramData%\offveil\desync\desync-strategies.json` (`OFFVEIL_DESYNC_CACHE`
+override). Ruleset candidates are limited to an allowlist of ByeDPI flags.
 
 Trials preserve the physical egress bind, use separate loopback ports, and
 are cancelled on stop. Failed real-port verification restores the previous
@@ -59,5 +76,5 @@ checked-in patches under `patches/` after verifying the upstream commit:
 `ssl_err` or rotating cached groups; `byedpi-hrr-clienthello.patch` desyncs a
 second ClientHello sent after a TLS 1.3 HelloRetryRequest (including after a
 leading ChangeCipherSpec record); `byedpi-darwin-timeout.patch` enables
-`--timeout` via `TCP_CONNECTIONTIMEOUT`, `TCP_RXT_CONNDROPTIME` and a
-first-response timer.
+`--timeout` via `TCP_CONNECTIONTIMEOUT` and `TCP_RXT_CONNDROPTIME`. The restore
+and first-response timeout patches are shared with Windows.

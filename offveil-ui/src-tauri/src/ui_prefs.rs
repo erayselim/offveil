@@ -20,6 +20,10 @@ pub struct UiPrefs {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub auto_download_updates: bool,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    #[serde(default)]
+    pub full_protection: bool,
 }
 
 fn default_true() -> bool {
@@ -34,6 +38,8 @@ impl Default for UiPrefs {
             app_icon: None,
             auto_check_updates: true,
             auto_download_updates: false,
+            notifications: true,
+            full_protection: false,
         }
     }
 }
@@ -212,6 +218,8 @@ mod tests {
             app_icon: Some("default".into()),
             auto_check_updates: false,
             auto_download_updates: true,
+            notifications: false,
+            full_protection: true,
         };
         normalize(&mut prefs);
         write_to_path(&path, &prefs).unwrap();
@@ -223,8 +231,17 @@ mod tests {
         assert_eq!(loaded.app_icon.as_deref(), Some("default"));
         assert!(!loaded.auto_check_updates);
         assert!(loaded.auto_download_updates);
+        assert!(!loaded.notifications);
+        assert!(loaded.full_protection);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_are_on_for_files_written_before_the_setting() {
+        let prefs: UiPrefs = serde_json::from_str(r#"{"locale":"tr"}"#).unwrap();
+        assert!(prefs.notifications);
+        assert!(!prefs.full_protection);
     }
 
     #[test]

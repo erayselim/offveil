@@ -14,7 +14,7 @@ body:
       label: Platform
       options:
         - "Windows 64-bit"
-        - "Mac — Apple Silicon"
+        - "Mac (Apple Silicon)"
     validations:
       required: true
   - type: input

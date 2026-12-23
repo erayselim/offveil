@@ -24,9 +24,11 @@ func PickEgress(adapters []AdapterInfo) *EgressInfo {
 	if best == nil {
 		return nil
 	}
-	gw := ""
-	if len(best.Gateways) > 0 {
-		gw = best.Gateways[0]
+	// The OS lists IPv4 and IPv6 gateways in no fixed order, and the learned
+	// strategy of a line is stored under its gateway.
+	gw := best.Gateways[0]
+	if v4 := FirstIPv4(best.Gateways); v4 != "" {
+		gw = v4
 	}
 	return &EgressInfo{
 		Name:    best.Name,

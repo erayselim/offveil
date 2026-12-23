@@ -9,12 +9,13 @@ import (
 )
 
 // ValidateNativeArguments parses every native strategy with the real sidecar,
-// both as written and in its deployed pass-through-first form. --help follows
+// both as written and in its deployed forms. --help follows
 // the strategy so getopt must parse all production arguments.
 func ValidateNativeArguments(ctx context.Context, binary string, extra ...Strategy) error {
 	var all []Strategy
 	for _, strategy := range append(NativeScanCandidates(), extra...) {
-		all = append(all, strategy, PassThroughFirst(strategy))
+		wrapped := PassThroughFirst(strategy)
+		all = append(all, strategy, wrapped, tryFirstForHosts(wrapped, []string{"a.example", "b.example"}))
 	}
 	for _, strategy := range all {
 		args := append(BuildArgsBind("127.0.0.1", 18080, strategy, "127.0.0.1"), "--help")

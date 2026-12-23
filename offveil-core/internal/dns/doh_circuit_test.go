@@ -19,11 +19,16 @@ func TestDoHCircuitOpensAfterFailures(t *testing.T) {
 	msg := new(mdns.Msg)
 	msg.SetQuestion("example.com.", mdns.TypeA)
 
-	for i := 0; i < dohFailThreshold; i++ {
-		_, _, err := c.Exchange(context.Background(), msg)
-		if err == nil {
-			t.Fatalf("iter %d: expected DoH failure", i)
+	c.plainExchange = func(_ context.Context, q *mdns.Msg) (*mdns.Msg, string, error) {
+		return dnsAnswer(q, "203.0.113.89", 60), "plain-test", nil
+	}
+	clock := time.Now()
+	c.nowFn = func() time.Time { return clock }
+	for range dohFailThreshold {
+		if _, _, plain, err := c.exchangeWithFallback(context.Background(), msg); err != nil || !plain {
+			t.Fatalf("plain=%v err=%v", plain, err)
 		}
+		clock = clock.Add(dohFailWindow)
 	}
 	if c.Mode() != "plain_skip" {
 		t.Fatalf("mode=%q want plain_skip", c.Mode())

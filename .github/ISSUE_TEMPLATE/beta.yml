@@ -14,14 +14,14 @@ body:
       label: Platform
       options:
         - "Windows 64-bit"
-        - "Mac — Apple Silicon"
+        - "Mac (Apple Silicon)"
     validations:
       required: true
   - type: input
     id: app_version
     attributes:
       label: offveil sürümü
-      placeholder: "1.1.0 — Ayarlar'da görebilirsiniz"
+      placeholder: "1.1.0 (Ayarlar'da yazar)"
     validations:
       required: true
   - type: input

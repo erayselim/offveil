@@ -12,14 +12,25 @@ use tauri::{AppHandle, Manager};
 
 use crate::core_ipc;
 use crate::service::{self, BootstrapState};
-use crate::split_tunnel;
 use crate::QUITTING;
+use crate::{full_protection, split_tunnel};
 
 static CONNECTING: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The last run gave up without being told to.
+static FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn cancel_pending() {
     CANCELLED.store(true, Ordering::SeqCst);
+    clear_failure();
+}
+
+pub fn failed() -> bool {
+    FAILED.load(Ordering::SeqCst)
+}
+
+pub fn clear_failure() {
+    FAILED.store(false, Ordering::SeqCst);
 }
 
 fn disabled_marker(app: &AppHandle) -> PathBuf {
@@ -85,16 +96,26 @@ pub fn spawn(app: &AppHandle) {
     }
     let marker = disabled_marker(app);
     let config_dir = split_tunnel::config_dir(app);
+    let app = app.clone();
     thread::spawn(move || {
         // spawn() is called during setup and from a synchronous UI command.
         // Probe IPC and compare Mac payloads here, so neither can stall tray
         // clicks or window presentation on the main event loop.
-        // Missing service / start grant cannot recover without admin — don't retry.
-        if !matches!(service::probe().state, BootstrapState::NeedsInstall) {
-            let _ok = try_connect_loop(&marker, &config_dir);
+        // Missing service / start grant cannot recover without admin: don't retry.
+        clear_failure();
+        let connected = !matches!(service::probe().state, BootstrapState::NeedsInstall)
+            && try_connect_loop(&app, &marker, &config_dir);
+        if !connected && !stopped(&marker) {
+            FAILED.store(true, Ordering::SeqCst);
+            crate::monitor::wake();
         }
         CONNECTING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Quitting, disconnecting and switching the setting off end a run on purpose.
+fn stopped(disabled: &Path) -> bool {
+    QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) || disabled.is_file()
 }
 
 fn is_permanent_err(err: &str) -> bool {
@@ -103,15 +124,12 @@ fn is_permanent_err(err: &str) -> bool {
         || err.contains("password is required")
 }
 
-fn try_connect_loop(disabled: &Path, config_dir: &Path) -> bool {
+fn try_connect_loop(app: &AppHandle, disabled: &Path, config_dir: &Path) -> bool {
     for attempt in 0..16 {
-        if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
+        if stopped(disabled) {
             return false;
         }
-        if disabled.is_file() {
-            return false;
-        }
-        match try_connect_once(disabled, config_dir) {
+        match try_connect_once(app, disabled, config_dir) {
             Ok(()) => return true,
             Err(e) if is_permanent_err(&e) => {
                 eprintln!("offveil autoconnect: skipped ({e})");
@@ -126,29 +144,31 @@ fn try_connect_loop(disabled: &Path, config_dir: &Path) -> bool {
     false
 }
 
-fn try_connect_once(disabled: &Path, config_dir: &Path) -> Result<(), String> {
-    if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) || disabled.is_file() {
+fn try_connect_once(app: &AppHandle, disabled: &Path, config_dir: &Path) -> Result<(), String> {
+    if stopped(disabled) {
         return Err("quitting".into());
     }
     if let Ok(s) = core_ipc::status() {
         crate::cache_status(Some(s.clone()));
         split_tunnel::sync_pending_in_dir(config_dir)?;
+        full_protection::sync(app);
         if s.protection || s.state == "starting" {
             return Ok(());
         }
     }
     service::start_installed()?;
-    if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) || disabled.is_file() {
+    if stopped(disabled) {
         return Err("quitting".into());
     }
     split_tunnel::sync_pending_in_dir(config_dir)?;
+    full_protection::sync(app);
     if let Ok(s) = core_ipc::status() {
         crate::cache_status(Some(s.clone()));
         if s.protection || s.state == "starting" {
             return Ok(());
         }
     }
-    if QUITTING.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) || disabled.is_file() {
+    if stopped(disabled) {
         return Err("quitting".into());
     }
     match core_ipc::start() {

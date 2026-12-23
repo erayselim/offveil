@@ -1,9 +1,22 @@
+mod alerts;
 mod app_updates;
 mod autoconnect;
 mod autostart;
 mod command;
 mod core_ipc;
 mod diagnostics;
+mod full_protection;
+mod monitor;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(windows, path = "notify_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "notify_macos.rs")]
+mod notify;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod notify {
+    pub fn show(_app_id: &str, _title: &str, _body: &str) -> Result<(), String> {
+        Err("notifications are not supported on this platform".into())
+    }
+}
 #[cfg(any(target_os = "macos", test))]
 mod payload;
 mod service;
@@ -42,13 +55,53 @@ static WEBVIEW_SUSPENDING: AtomicBool = AtomicBool::new(false);
 /// Last known core status cached in Rust so lazy WebView recreates hydrate instantly.
 static CACHED_STATUS: OnceLock<Mutex<Option<Status>>> = OnceLock::new();
 
+/// True after the core reported protection on, until we stop it ourselves.
+#[cfg(not(target_os = "macos"))]
+static PROTECTION_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Runs `stop` against a live core. A crashed core is back within seconds and
+/// restores protection, so an unreachable one that was protecting is brought up
+/// first; otherwise the request would be lost. macOS stops through the installed
+/// binary, which needs no running core.
+#[cfg(not(target_os = "macos"))]
+fn stop_through_core<T>(
+    was_protecting: &AtomicBool,
+    reachable: impl FnOnce() -> bool,
+    start: impl FnOnce() -> bool,
+    stop: impl FnOnce() -> T,
+) -> Option<T> {
+    let live = reachable() || (was_protecting.load(Ordering::SeqCst) && start());
+    let result = live.then(stop);
+    was_protecting.store(false, Ordering::SeqCst);
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop_core_with<T>(stop: impl FnOnce() -> T) -> Option<T> {
+    stop_through_core(
+        &PROTECTION_SEEN,
+        core_ipc::is_reachable,
+        || service::start_installed().is_ok(),
+        stop,
+    )
+}
+
 pub(crate) fn cache_status(status: Option<Status>) {
+    store_status(status);
+    monitor::wake();
+}
+
+pub(crate) fn store_status(status: Option<Status>) {
+    #[cfg(not(target_os = "macos"))]
+    if status.as_ref().is_some_and(|s| s.protection) {
+        PROTECTION_SEEN.store(true, Ordering::SeqCst);
+    }
     let lock = CACHED_STATUS.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     *guard = status;
 }
 
-fn cached_status() -> Option<Status> {
+pub(crate) fn cached_status() -> Option<Status> {
     let lock = CACHED_STATUS.get_or_init(|| Mutex::new(None));
     lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -77,6 +130,7 @@ struct UiOpGuard {
 
 impl Drop for UiOpGuard {
     fn drop(&mut self) {
+        monitor::user_acted();
         if ACTIVE_UI_OPS.fetch_sub(1, Ordering::SeqCst) == 1 {
             schedule_post_op_idle(self.app.clone());
         }
@@ -88,7 +142,7 @@ fn begin_ui_op(app: &AppHandle) -> UiOpGuard {
     UiOpGuard { app: app.clone() }
 }
 
-fn active_ui_ops() -> usize {
+pub(crate) fn active_ui_ops() -> usize {
     ACTIVE_UI_OPS.load(Ordering::SeqCst)
 }
 
@@ -114,7 +168,10 @@ static MAIN_GEN: AtomicU64 = AtomicU64::new(0);
 /// True while the hide fade is running (window still visible).
 static DISMISSING: AtomicBool = AtomicBool::new(false);
 /// Native tray menu labels: false = Turkish, true = English.
-static TRAY_LOCALE_EN: AtomicBool = AtomicBool::new(false);
+pub(crate) static TRAY_LOCALE_EN: AtomicBool = AtomicBool::new(false);
+/// Disabled first line of the tray menu that names the current state.
+#[cfg(not(target_os = "macos"))]
+static TRAY_STATUS: Mutex<Option<MenuItem<tauri::Wry>>> = Mutex::new(None);
 
 const TRAY_ID: &str = "main";
 const REVEAL_MS: u64 = 160;
@@ -168,6 +225,8 @@ struct InitialSnapshot {
     cached_status: Option<Status>,
     autostart_on: bool,
     autoconnect_on: bool,
+    notifications_on: bool,
+    full_protection_on: bool,
     update_state: UpdateStateSnapshot,
     prefs_persisted: bool,
 }
@@ -179,6 +238,8 @@ fn get_initial_snapshot(app: AppHandle) -> InitialSnapshot {
         cached_status: cached_status(),
         autostart_on: autostart::pref_enabled(&app),
         autoconnect_on: autoconnect::pref_enabled(&app),
+        notifications_on: app.state::<UiPrefsStore>().get(&app).notifications,
+        full_protection_on: app.state::<UiPrefsStore>().get(&app).full_protection,
         update_state: app.state::<UpdateManager>().snapshot(),
         prefs_persisted,
     }
@@ -223,6 +284,7 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
     }
     let _op = begin_ui_op(&app);
     let config_dir = split_tunnel::config_dir(&app);
+    let handle = app.clone();
     let result = run_blocking(move || {
         if QUITTING.load(Ordering::SeqCst) {
             return Err("Uygulama kapanıyor".into());
@@ -230,7 +292,12 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
         if enabled {
             service::start_installed()?;
             split_tunnel::sync_pending_in_dir(&config_dir)?;
-            core_ipc::start()
+            full_protection::sync(&handle);
+            match core_ipc::start() {
+                // The core restored protection itself after a crash.
+                Err(e) if e.contains("already_running") => core_ipc::status(),
+                result => result,
+            }
         } else {
             autoconnect::cancel_pending();
             #[cfg(target_os = "macos")]
@@ -240,10 +307,11 @@ async fn set_protection(app: AppHandle, enabled: bool) -> Result<Status, String>
             }
             #[cfg(not(target_os = "macos"))]
             {
-                if !core_ipc::is_reachable() {
-                    Ok(core_ipc::Status::stopped())
-                } else {
-                    core_ipc::stop()
+                match stop_core_with(core_ipc::stop) {
+                    // Nothing was running, or it had not come back up yet.
+                    None => Ok(core_ipc::Status::stopped()),
+                    Some(Err(e)) if e.contains("not_running") => Ok(core_ipc::Status::stopped()),
+                    Some(result) => result,
                 }
             }
         }
@@ -268,12 +336,14 @@ async fn restart_protection(app: AppHandle) -> Result<Status, String> {
     }
     let _op = begin_ui_op(&app);
     let config_dir = split_tunnel::config_dir(&app);
+    let handle = app.clone();
     let result = run_blocking(move || {
         if QUITTING.load(Ordering::SeqCst) {
             return Err("Uygulama kapanıyor".into());
         }
         service::start_installed()?;
         split_tunnel::sync_pending_in_dir(&config_dir)?;
+        full_protection::sync(&handle);
         core_ipc::restart()
     })
     .await;
@@ -316,7 +386,7 @@ async fn revert_network(app: AppHandle) -> Result<Status, String> {
         match core_ipc::repair() {
             Ok(s) => Ok(s),
             Err(e) if core_ipc::is_unknown_method(&e) => {
-                // Still an old image — stop is the best live cleanup we have.
+                // Still an old image: stop is the best live cleanup we have.
                 match core_ipc::stop() {
                     Ok(s) => Ok(s),
                     Err(stop_err) if stop_err.contains("not_running") => {
@@ -475,12 +545,12 @@ pub(crate) async fn prepare_update_for_install() -> Result<(), String> {
         return service::stop_for_update();
         #[cfg(not(target_os = "macos"))]
         {
-            if core_ipc::is_reachable() {
+            stop_core_with(|| {
                 if core_ipc::shutdown().is_err() {
                     let _ = core_ipc::stop();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(600));
-            }
+            });
             Ok(())
         }
     })
@@ -1042,7 +1112,7 @@ fn position_over_tray(win: &tauri::WebviewWindow) {
     ));
 }
 
-fn show_main(app: &AppHandle) {
+pub(crate) fn show_main(app: &AppHandle) {
     START_HIDDEN.store(false, Ordering::SeqCst);
     cancel_blur_hide();
     if let Some(win) = app.get_webview_window("main") {
@@ -1081,15 +1151,31 @@ fn tray_labels(english: bool) -> (&'static str, &'static str) {
 #[cfg(not(target_os = "macos"))]
 fn build_tray_menu(app: &AppHandle, english: bool) -> tauri::Result<Menu<tauri::Wry>> {
     let (show, quit) = tray_labels(english);
+    let status_i = MenuItem::with_id(app, "tray-status", monitor::label(), false, None::<&str>)?;
+    *TRAY_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(status_i.clone());
+    let status_sep = PredefinedMenuItem::separator(app)?;
     let show_i = MenuItem::with_id(app, "tray-show", show, true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_i = MenuItem::with_id(app, "tray-quit", quit, true, None::<&str>)?;
-    Menu::with_items(app, &[&show_i, &sep, &quit_i])
+    Menu::with_items(app, &[&status_i, &status_sep, &show_i, &sep, &quit_i])
+}
+
+/// Shows the current state in the tray. Runs on the main thread.
+pub(crate) fn refresh_tray(app: &AppHandle, attention: bool) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_tooltip(Some(monitor::tooltip()))
+            .map_err(|e| format!("Failed to set tray tooltip: {e}"))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(item) = &*TRAY_STATUS.lock().unwrap_or_else(|e| e.into_inner()) {
+        item.set_text(monitor::label())
+            .map_err(|e| format!("Failed to set tray status: {e}"))?;
+    }
+    tray_icon::set_attention(app, attention)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn apply_tray_locale(app: &AppHandle, english: bool) {
-    TRAY_LOCALE_EN.store(english, Ordering::SeqCst);
     let Ok(menu) = build_tray_menu(app, english) else {
         return;
     };
@@ -1145,11 +1231,37 @@ fn set_tray_locale(app: AppHandle, locale: String) {
     app.state::<UiPrefsStore>().update(&app, |p| {
         p.locale = Some(if english { "en" } else { "tr" }.into());
     });
-    if TRAY_LOCALE_EN.load(Ordering::SeqCst) == english {
+    if TRAY_LOCALE_EN.swap(english, Ordering::SeqCst) == english {
         return;
     }
     #[cfg(not(target_os = "macos"))]
     apply_tray_locale(&app, english);
+    monitor::wake();
+}
+
+#[tauri::command]
+fn notifications_set(app: AppHandle, enabled: bool) -> bool {
+    app.state::<UiPrefsStore>()
+        .update(&app, |p| p.notifications = enabled)
+        .notifications
+}
+
+/// Applies to a running session before it returns.
+#[tauri::command]
+async fn full_protection_set(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let _op = begin_ui_op(&app);
+    run_blocking(move || full_protection::set(&app, enabled)).await
+}
+
+/// macOS keeps its own permission; the setting alone cannot override it.
+#[tauri::command]
+async fn notifications_blocked() -> bool {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(notify::blocked)
+        .await
+        .unwrap_or(false);
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Change the tray appearance: `"system"` or `"default"` (the green brand icon).
@@ -1218,14 +1330,20 @@ fn stop_core_for_exit() {
         eprintln!("offveil quit: {error}");
     }
     #[cfg(not(target_os = "macos"))]
-    if core_ipc::is_reachable() {
+    stop_core_with(|| {
         let _ = core_ipc::shutdown();
         // Brief wait for the service manager to release the transport.
         std::thread::sleep(std::time::Duration::from_millis(400));
-    }
+    });
 }
 
 /// Stop offveil-core (protection + demand-start service), then exit the UI.
+/// Started by a notification left over from an earlier run, or by any web page
+/// that uses the protocol. That opens the panel but must not turn protection on.
+fn opened_by_link(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| arg.starts_with("offveil:"))
+}
+
 fn quit_with_core(app: &AppHandle) {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
@@ -1296,6 +1414,9 @@ pub fn run() {
             autostart_set,
             autoconnect_is_enabled,
             autoconnect_set,
+            notifications_set,
+            notifications_blocked,
+            full_protection_set,
             get_split_tunnel,
             set_split_tunnel,
             pick_split_tunnel_apps,
@@ -1320,7 +1441,7 @@ pub fn run() {
             app.manage(UpdateManager::new(update_prefs));
 
             let tray = TrayIconBuilder::with_id(TRAY_ID)
-                .tooltip("offveil")
+                .tooltip(monitor::tooltip())
                 .icon(tray_icon::image()?)
                 .icon_as_template(tray_icon::is_template())
                 .show_menu_on_left_click(false)
@@ -1354,6 +1475,7 @@ pub fn run() {
 
             let _ = tray.build(app)?;
             tray_icon::watch_system_theme(app.handle());
+            monitor::spawn(app.handle());
 
             #[cfg(target_os = "macos")]
             {
@@ -1364,7 +1486,9 @@ pub fn run() {
             std::thread::spawn(move || {
                 autostart::sync_on_launch(&autostart_app);
             });
-            autoconnect::spawn(app.handle());
+            if !opened_by_link(std::env::args()) {
+                autoconnect::spawn(app.handle());
+            }
             app_updates::spawn_startup_check(app.handle());
 
             app.set_theme(Some(if dark_theme {
@@ -1460,8 +1584,38 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{diag_allow_root, path_under_diag_root, strip_windows_verbatim};
+    use super::{diag_allow_root, opened_by_link, path_under_diag_root, strip_windows_verbatim};
     use std::path::Path;
+
+    #[test]
+    fn only_a_link_launch_leaves_protection_alone() {
+        let launch = |arg: &str| opened_by_link(["offveil.exe", arg].map(String::from).into_iter());
+        assert!(launch("offveil:open"));
+        assert!(!launch("--tray"));
+        assert!(!launch(""));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn stop_reaches_a_core_that_is_restarting_after_a_crash() {
+        use super::stop_through_core;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // (was protecting, reachable, can start) -> stop request delivered
+        for (protecting, reachable, starts, delivered) in [
+            (true, false, true, true),
+            (true, false, false, false),
+            (true, true, false, true),
+            (false, true, false, true),
+            // Never wake an idle service only to stop it, e.g. during an update.
+            (false, false, true, false),
+        ] {
+            let seen = AtomicBool::new(protecting);
+            let result = stop_through_core(&seen, || reachable, || starts, || ());
+            assert_eq!(result.is_some(), delivered);
+            assert!(!seen.load(Ordering::SeqCst));
+        }
+    }
 
     #[test]
     fn diag_root_is_machine_data_dir() {

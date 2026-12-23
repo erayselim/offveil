@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/capture"
+	"github.com/erayselim/offveil/offveil-core/internal/desync"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
@@ -168,6 +169,8 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 	// identity, egress binding, components, and a quick control probe are all healthy.
 	changed := e.physicalNetworkChangedLocked(ni.Fingerprint)
 	if reason != "power_resume" && !changed && !deferred {
+		// Lookups that failed while the line was settling say nothing about it.
+		e.resetDNSCacheLocked()
 		e.mu.Unlock()
 		slog.Info("engine: self-heal skipped (network identity unchanged)", "reason", reason)
 		return
@@ -234,6 +237,8 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 	e.healAt = at
 
 	if err != nil {
+		// The network watchers stopped with the old session.
+		e.recoveryFailed = true
 		slog.Warn("engine: self-heal start failed", "reason", reason, "err", err.Message)
 		return
 	}
@@ -408,6 +413,12 @@ func (e *Engine) powerResumeHealthy(ctx context.Context, generation, session uin
 // interface is the same: only the helper's source address and the
 // measurements are refreshed. It reports false when a full rebuild is needed.
 func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
+	line := e.lineIDLocked()
+	adopt := func(egress capture.EgressInfo) {
+		info := *e.captureInfo
+		info.Egress = &egress
+		e.captureInfo = &info
+	}
 	rebind := func(mode string) {
 		e.recordFailureLocked(diag.Failure{Component: "engine", Event: "network_rebind", Reason: reason, Stage: mode,
 			FingerprintBefore: e.networkFingerprint, FingerprintAfter: fingerprint})
@@ -417,7 +428,11 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 		for _, g := range e.groups {
 			g.Failures, g.Unreachable = 0, false
 			g.RecentFailures, g.RetryAfter = 0, time.Time{}
+			if e.lineIDLocked() != line {
+				g.LastScan = time.Time{} // it said nothing about this line
+			}
 		}
+		e.recheckAt = time.Time{}
 		e.lastHealAt = time.Now().UTC()
 		e.healCount++
 		e.healReason, e.healAt = reason, e.lastHealAt.Format(time.RFC3339)
@@ -433,6 +448,7 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 			if err != nil || snap == nil || snap.Egress == nil || snap.Egress.Name != e.captureInfo.Egress.Name || snap.Egress.IPv4 != e.captureInfo.Egress.IPv4 {
 				return false
 			}
+			adopt(*snap.Egress)
 		}
 		rebind("measure")
 		return true
@@ -452,17 +468,23 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 	if err != nil || snap == nil || snap.Egress == nil || snap.Egress.Name != e.captureInfo.Egress.Name {
 		return false
 	}
-	egress := *snap.Egress
-	if egress.IPv4 != e.captureInfo.Egress.IPv4 {
+	previous := e.captureInfo.Egress.IPv4
+	adopt(*snap.Egress)
+	if snap.Egress.IPv4 != previous {
+		rebound := func(cfg desync.Config) desync.Config {
+			cfg.ConnIP, cfg.BlockedHosts = snap.Egress.IPv4, nil // blocked groups were measured on the old line
+			if learned, ok := e.lookupCachedStrategyLocked(); ok {
+				cfg.Strategy = desync.PassThroughFirst(learned)
+			}
+			return cfg
+		}
 		if e.desyncFallback {
 			if e.desyncConfig != nil {
-				next := *e.desyncConfig
-				next.ConnIP = egress.IPv4
+				next := rebound(*e.desyncConfig)
 				e.desyncConfig = &next
 			}
 		} else {
-			next := *e.desyncConfig
-			next.ConnIP = egress.IPv4
+			next := rebound(*e.desyncConfig)
 			_ = e.des.Close()
 			des, err := e.startDesync(next)
 			if err != nil || des == nil || !des.Info().Up {
@@ -477,9 +499,6 @@ func (e *Engine) softRebindLocked(reason, fingerprint string) bool {
 			e.des, e.desyncConfig, e.desyncInfo = des, &next, &info
 		}
 	}
-	captureInfo := *e.captureInfo
-	captureInfo.Egress = &egress
-	e.captureInfo = &captureInfo
 	rebind("soft")
 	return true
 }
@@ -652,7 +671,7 @@ func (e *Engine) buildDiagInputLocked() diag.Input {
 		in.Sidecars["classification"] = e.classification
 	}
 	if e.layer != "" {
-		in.Sidecars["layer"] = map[string]any{"mode": e.layer, "reason": e.layerReason, "retries": e.layerRetries, "adapter_wait": e.attachTook}
+		in.Sidecars["layer"] = map[string]any{"mode": e.layer, "reason": e.layerReason, "retries": e.layerRetries, "always_full": e.fullProtection, "vpn": e.vpn, "adapter_wait": e.attachTook}
 	}
 	if len(e.tunnelTrials) > 0 {
 		in.Sidecars["warp_endpoints"] = e.tunnelTrials

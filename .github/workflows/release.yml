@@ -140,7 +140,7 @@ jobs:
           "installer=$($nsis.Name)" >> $env:GITHUB_OUTPUT
           "dir=$out" >> $env:GITHUB_OUTPUT
 
-      - name: Verify clean install and prior-beta upgrade
+      - name: Verify clean install and upgrades from prior versions
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 )
 
 // Cloudflare consumer WARP API (wgcf-compatible). Undocumented; may break.
@@ -20,6 +24,10 @@ const (
 	warpTOSURL  = "https://www.cloudflare.com/application/terms/"
 	// Cloudflare WARP peer public key (stable across free WARP).
 	warpPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+	// warpRefreshTimeout applies when a saved profile can stand in for the API;
+	// the endpoint preflight that follows shares the caller's deadline.
+	warpRefreshTimeout = 5 * time.Second
 )
 
 // WARPAccount is persisted device registration.
@@ -29,6 +37,8 @@ type WARPAccount struct {
 	PrivateKey  string `json:"private_key"`
 	License     string `json:"license,omitempty"`
 	CreatedAt   string `json:"created_at"`
+	// Config is the last usable answer of the API, for starts without it.
+	Config *warpConfigBody `json:"config,omitempty"`
 }
 
 // WARPProfile is enough to build a selective WireGuard endpoint.
@@ -110,19 +120,35 @@ func loadOrRegisterWARP(ctx context.Context, dataDir string, client *http.Client
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, nil, err
-	}
-	path := filepath.Join(dataDir, "warp-account.json")
+	path := filepath.Join(dataDir, warpAccountFile)
 
 	if acc, err := loadWARPAccount(path); err == nil && acc.DeviceID != "" && acc.PrivateKey != "" {
-		prof, err := fetchWARPProfile(ctx, client, acc)
+		saved := acc.Config
+		fetchCtx, cancel := ctx, context.CancelFunc(func() {})
+		if saved != nil {
+			fetchCtx, cancel = context.WithTimeout(ctx, warpRefreshTimeout)
+		}
+		prof, err := fetchWARPProfile(fetchCtx, client, acc)
+		cancel()
 		if err == nil {
+			if !reflect.DeepEqual(saved, acc.Config) {
+				if err := saveWARPAccount(path, acc); err != nil {
+					slog.Warn("warp: profile not saved", "err", err)
+				}
+			}
 			return acc, prof, nil
 		}
 		var status *warpHTTPError
 		if !errors.As(err, &status) || (status.code != http.StatusUnauthorized && status.code != http.StatusNotFound) {
-			return acc, nil, err
+			if saved == nil || ctx.Err() != nil {
+				return acc, nil, err
+			}
+			prof, savedErr := profileFromConfig(acc.PrivateKey, *saved)
+			if savedErr != nil {
+				return acc, nil, err
+			}
+			slog.Warn("warp: API unavailable, using the saved profile", "reason", providerFailureReason(err))
+			return acc, prof, nil
 		}
 		// Only a rejected token or missing device warrants another registration.
 		// Network errors, rate limits and server failures preserve the account.
@@ -155,7 +181,7 @@ func saveWARPAccount(path string, acc *WARPAccount) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	return appdir.WriteFileAtomic(path, b, 0o600)
 }
 
 func registerWARP(ctx context.Context, client *http.Client) (*WARPAccount, *WARPProfile, error) {
@@ -220,6 +246,8 @@ func registerWARP(ctx context.Context, client *http.Client) (*WARPAccount, *WARP
 		if err != nil {
 			return acc, nil, err
 		}
+	} else {
+		acc.Config = &reg.Config
 	}
 	return acc, prof, nil
 }
@@ -255,6 +283,7 @@ func (e *warpHTTPError) Error() string {
 	return fmt.Sprintf("warp %s HTTP %d", op, e.code)
 }
 
+// fetchWARPProfile keeps the answer in acc.Config when it is usable.
 func fetchWARPProfile(ctx context.Context, client *http.Client, acc *WARPAccount) (*WARPProfile, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, warpAPIBase+"/reg/"+acc.DeviceID, nil)
 	if err != nil {
@@ -275,7 +304,12 @@ func fetchWARPProfile(ctx context.Context, client *http.Client, acc *WARPAccount
 	if err := json.Unmarshal(payload, &reg); err != nil {
 		return nil, err
 	}
-	return profileFromConfig(acc.PrivateKey, reg.Config)
+	prof, err := profileFromConfig(acc.PrivateKey, reg.Config)
+	if err != nil {
+		return nil, err
+	}
+	acc.Config = &reg.Config
+	return prof, nil
 }
 
 func profileFromConfig(privateKey string, cfg warpConfigBody) (*WARPProfile, error) {

@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -233,7 +232,7 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 
 	// Background provider changes may finish after Stop/new Start. Each launch
 	// owns a distinct configuration so a late write cannot replace a new one's.
-	configFile, err := os.CreateTemp(cfg.DataDir, "sing-box-*.json")
+	configFile, err := os.CreateTemp(cfg.DataDir, configPattern)
 	if err != nil {
 		return nil, false, FailConfig, stageError("configuration_write", "", err)
 	}
@@ -355,6 +354,11 @@ func startOne(cfg Config, attempt providerAttempt) (s *session, ok bool, class F
 	}
 	s.up.Store(true)
 	keepConfig = true
+	child := s.child
+	go func() {
+		child.Wait()
+		_ = os.Remove(cfgPath)
+	}()
 	slog.Info("tunnel: selective outbound up",
 		"provider", provider,
 		"socks", s.socks,
@@ -629,20 +633,6 @@ func splitDesyncSOCKS(addr string) (string, int) {
 		host = "127.0.0.1"
 	}
 	return host, n
-}
-
-func resolveDataDir(explicit string) (string, error) {
-	if explicit != "" {
-		return explicit, os.MkdirAll(explicit, 0o700)
-	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Join(filepath.Dir(exe), "data")
-		if err := os.MkdirAll(dir, 0o700); err == nil {
-			return dir, nil
-		}
-	}
-	dir := filepath.Join("data")
-	return dir, os.MkdirAll(dir, 0o700)
 }
 
 func withDefaultEnv(base []string, key, value string) []string {

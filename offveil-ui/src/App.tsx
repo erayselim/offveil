@@ -62,6 +62,7 @@ import {
   connectionState,
   isBrokenStatus as isBroken,
   isLimitedStatus,
+  dnsPortHolder,
   isPlainDnsFallback,
   type DnsStatus,
   type NetworkStatus,
@@ -177,6 +178,8 @@ type InitialSnapshot = {
   cachedStatus: Status | null;
   autostartOn: boolean;
   autoconnectOn: boolean;
+  notificationsOn: boolean;
+  fullProtectionOn: boolean;
   updateState: UpdateStateSnapshot;
   prefsPersisted: boolean;
 };
@@ -186,6 +189,23 @@ type Panel = "home" | "settings" | "appearance" | "split-tunnel";
 type BusyKind = "connect" | "disconnect" | "refresh" | "reset" | null;
 
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
+
+function limitedHint(reason: string | undefined, m: ReturnType<typeof t>): string {
+  switch (reason) {
+    case "dns_plain_fallback":
+      return m.dnsPlainFallbackHint;
+    case "dns_not_steered":
+      return m.dnsNotSteeredHint;
+    case "dns_policy_override":
+      return m.dnsPolicyHint;
+    case "vpn_active":
+      return m.vpnHint;
+    case "vpn_dns":
+      return m.vpnDnsHint;
+    default:
+      return m.limitedHint;
+  }
+}
 
 function copyFor(
   locale: Locale,
@@ -229,13 +249,13 @@ function copyFor(
   if (connection === "offline") {
     return { title: m.offline, hint: m.offlineHint };
   }
+  if (connection === "searching") {
+    return { title: m.searching, hint: m.searchingHint };
+  }
   if (connection === "limited") {
     return {
       title: m.limited,
-      hint:
-        status?.network?.reason === "dns_plain_fallback"
-          ? m.dnsPlainFallbackHint
-          : m.limitedHint,
+      hint: limitedHint(status?.network?.reason, m),
     };
   }
   if (connection === "protected") {
@@ -244,7 +264,11 @@ function copyFor(
       hint: isPlainDnsFallback(status) ? m.dnsPlainFallbackHint : m.protectedHint,
     };
   }
-  return { title: m.notProtected, hint: m.notProtectedHint };
+  const holder = dnsPortHolder(status?.last_error);
+  return {
+    title: m.notProtected,
+    hint: holder ? m.dnsPortBusyHint.replace("{app}", holder) : m.notProtectedHint,
+  };
 }
 
 const MIN_BUSY_MS = 300;
@@ -329,6 +353,10 @@ export default function App() {
   const [diagNote, setDiagNote] = useState<string | null>(null);
   const [autostartOn, setAutostartOn] = useState(true);
   const [autoconnectOn, setAutoconnectOn] = useState(true);
+  const [notificationsOn, setNotificationsOn] = useState(true);
+  const [fullProtectionOn, setFullProtectionOn] = useState(false);
+  const [fullProtectionBusy, setFullProtectionBusy] = useState(false);
+  const [notificationsBlocked, setNotificationsBlocked] = useState(false);
   const [diagPath, setDiagPath] = useState<string | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
@@ -368,7 +396,8 @@ export default function App() {
 
   const fail = (e: unknown) => {
     statusErrorRef.current = false;
-    setError(String(e));
+    const holder = dnsPortHolder(String(e));
+    setError(holder ? t(locale).dnsPortBusyHint.replace("{app}", holder) : String(e));
   };
 
   const flashResetHint = () => {
@@ -544,6 +573,8 @@ export default function App() {
         if (cancelled) return;
         setAutostartOn(snap.autostartOn);
         setAutoconnectOn(snap.autoconnectOn);
+        setNotificationsOn(snap.notificationsOn);
+        setFullProtectionOn(snap.fullProtectionOn);
         hydrateUpdates(snap.updateState, snap.prefsPersisted);
         if (snap.cachedStatus) {
           applyStatus(snap.cachedStatus);
@@ -582,6 +613,21 @@ export default function App() {
       cancelled = true;
     };
   }, [applyStatus, hydrateUpdates, refreshSplitTunnel, refreshStatus]);
+
+  useEffect(() => {
+    if (panel !== "settings") return;
+    let cancelled = false;
+    void invoke<boolean>("notifications_blocked")
+      .then((blocked) => {
+        if (!cancelled) setNotificationsBlocked(blocked);
+      })
+      .catch(() => {
+        /* not running inside Tauri */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [panel]);
 
   const statusSplitMode = status?.split_tunnel?.mode;
   const statusSplitCount = status?.split_tunnel?.app_count;
@@ -663,6 +709,7 @@ export default function App() {
         setPhase("setup");
       } else {
         fail(e);
+        await refreshStatus(); // the home screen reads the reason from it
       }
     } finally {
       await holdBusy(started);
@@ -766,6 +813,32 @@ export default function App() {
       setAutoconnectOn(on);
     } catch (e) {
       fail(e);
+    }
+  }
+
+  async function onNotificationsToggle() {
+    try {
+      setNotificationsOn(
+        await invoke<boolean>("notifications_set", { enabled: !notificationsOn }),
+      );
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function onFullProtectionToggle() {
+    if (busy || fullProtectionBusy) return;
+    setFullProtectionBusy(true);
+    setError(null);
+    try {
+      setFullProtectionOn(
+        await invoke<boolean>("full_protection_set", { enabled: !fullProtectionOn }),
+      );
+      await refreshStatus();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setFullProtectionBusy(false);
     }
   }
 
@@ -1008,6 +1081,12 @@ export default function App() {
                       onAutostartToggle={() => void onAutostartToggle()}
                       autoconnectOn={autoconnectOn}
                       onAutoconnectToggle={() => void onAutoconnectToggle()}
+                      notificationsOn={notificationsOn}
+                      notificationsBlocked={notificationsBlocked}
+                      onNotificationsToggle={() => void onNotificationsToggle()}
+                      fullProtectionOn={fullProtectionOn}
+                      fullProtectionBusy={fullProtectionBusy}
+                      onFullProtectionToggle={() => void onFullProtectionToggle()}
                       autoCheckOn={updates.prefs.autoCheck}
                       onAutoCheckToggle={() =>
                         updates.setPrefs({

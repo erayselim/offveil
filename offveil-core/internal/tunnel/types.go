@@ -80,7 +80,8 @@ type Config struct {
 	ListenIP string
 	// ListenPort defaults to 18081 (desync uses 18080).
 	ListenPort int
-	// DataDir stores WARP credentials (default: beside exe / data).
+	// DataDir stores WARP credentials and sidecar configs (default: the
+	// protected machine data root).
 	DataDir string
 	// PreferReality forces Reality first when credentials are available.
 	PreferReality bool

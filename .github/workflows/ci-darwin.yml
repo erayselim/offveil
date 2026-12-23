@@ -56,6 +56,9 @@ jobs:
         run: bash ./scripts/build-byedpi-darwin.sh dist
       - name: ByeDPI survives file descriptor pressure
         run: python3 scripts/byedpi-darwin-resource-test.py offveil-core/dist/ciadpi
+      - name: ByeDPI handles silent, slow and resetting servers
+        working-directory: offveil-core
+        run: OFFVEIL_BYEDPI_TEST="$PWD/dist/ciadpi" go test ./internal/desync -count=1 -run '^TestNative'
       - name: Validate generated sing-box routing
         working-directory: offveil-core
         run: OFFVEIL_SINGBOX_TEST="$PWD/dist/sing-box" go test ./internal/tunnel -run '^TestNative(SingBoxConfig|NetworkUDPRouting|NetworkOpaqueTCPRouting|OpaqueUDPDirectRoundTrip|HijackedDNSUsesCoreStub)$'

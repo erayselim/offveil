@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-func localResolverListening() bool {
-	c, err := net.DialTimeout("tcp", "127.0.0.1:53", 200*time.Millisecond)
+func resolverListening(ip string) bool {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "53"), 200*time.Millisecond)
 	if err != nil {
 		return false
 	}

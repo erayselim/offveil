@@ -1,6 +1,7 @@
 package appservice_test
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -26,7 +27,7 @@ func newTestAPI(t *testing.T) *appservice.API {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := engine.New(cleanup.NewRegistry()).WithSplitTunnelStore(store)
+	eng := engine.New(cleanup.NewRegistry()).WithVPNCheck(nil).WithSplitTunnelStore(store)
 	return &appservice.API{Eng: eng}
 }
 
@@ -147,5 +148,26 @@ func TestSplitTunnelSetValidation(t *testing.T) {
 				t.Fatalf("expected bad_request, got %+v", rpcErr)
 			}
 		})
+	}
+}
+
+func TestFullProtectionSetValidatesAndStores(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protection.json")
+	t.Setenv("OFFVEIL_PROTECTION_PATH", path)
+	api := newTestAPI(t)
+	for _, params := range []map[string]any{nil, {}, {"enabled": "yes"}, {"enabled": nil}} {
+		if _, rpcErr := api.Handle("full_protection_set", params); rpcErr == nil || rpcErr.Code != ipc.CodeBadRequest {
+			t.Fatalf("params %v: %+v", params, rpcErr)
+		}
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a rejected request was stored")
+	}
+	got, rpcErr := api.Handle("full_protection_set", map[string]any{"enabled": true})
+	if reply, ok := got.(map[string]any); rpcErr != nil || !ok || reply["enabled"] != true {
+		t.Fatalf("reply=%v err=%+v", got, rpcErr)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !strings.Contains(string(raw), "true") {
+		t.Fatalf("stored=%q err=%v", raw, err)
 	}
 }

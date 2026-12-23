@@ -53,6 +53,9 @@ type Config struct {
 	ListenPort int
 	// Strategy overrides the default safe set when non-empty Args.
 	Strategy Strategy
+	// BlockedHosts get a pass-through-first Strategy on their first attempt.
+	// Subdomains are included.
+	BlockedHosts []string
 	// AssignJob attaches the child to the engine Job Object (orphan kill).
 	AssignJob func(*os.Process) error
 	// Sink receives probe failure/success (optional).

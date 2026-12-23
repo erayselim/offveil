@@ -48,7 +48,8 @@ try {
         $patches = @(
             "byedpi-on-fin-client-close.patch",
             "byedpi-hrr-clienthello.patch",
-            "byedpi-restore-timeout.patch"
+            "byedpi-restore-timeout.patch",
+            "byedpi-response-timeout.patch"
         )
         foreach ($patch in $patches) {
             $patchPath = Join-Path $PatchesDir $patch
@@ -68,7 +69,7 @@ try {
             "extend.c",
             "win_service.c"
         )
-        & $Gcc -D_DEFAULT_SOURCE -I. -std=c99 -O2 -s -static-libgcc -o ciadpi.exe @sources -lws2_32 -lmswsock
+        & $Gcc -D_DEFAULT_SOURCE -I. -std=c99 -O2 -s -static-libgcc "-Wl,--no-insert-timestamp" -o ciadpi.exe @sources -lws2_32 -lmswsock
         if ($LASTEXITCODE -ne 0) { throw "gcc build failed" }
         if (-not (Test-Path ".\ciadpi.exe")) { throw "ciadpi.exe was not produced" }
 

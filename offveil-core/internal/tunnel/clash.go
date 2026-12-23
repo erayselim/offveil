@@ -15,8 +15,10 @@ import (
 	"time"
 )
 
-// clashControl is sing-box's loopback selector API. The secret is per process
-// and never leaves memory; other local users cannot switch group paths.
+// clashControl is sing-box's loopback selector API. The secret is per gateway
+// and also stands in that gateway's config file, which lives in the protected
+// data directory until the process exits; other local users cannot read it or
+// switch group paths.
 type clashControl struct {
 	addr   string
 	secret string

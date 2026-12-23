@@ -1,6 +1,6 @@
 //go:build windows
 
-package tunnel
+package netbind
 
 import (
 	"encoding/binary"
@@ -8,7 +8,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func bindBootstrapSocket(fd uintptr, network string, index int) error {
+// Socket keeps fd on one interface, whatever the routing table says.
+func Socket(fd uintptr, network string, index int) error {
 	const unicastIF = 31 // IP_UNICAST_IF / IPV6_UNICAST_IF
 	if network == "tcp6" || network == "udp6" {
 		return windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, unicastIF, index)

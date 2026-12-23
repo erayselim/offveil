@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/desync"
-	"github.com/erayselim/offveil/offveil-core/internal/netinfo"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
@@ -88,7 +87,7 @@ func TestStrategyRecoveryTargetsCanaryAndCachesBaseStrategy(t *testing.T) {
 	if g := e.groupLocked("chat"); !g.OK || g.Failures != 0 || e.groupWork {
 		t.Fatalf("group: %+v", g)
 	}
-	cached, ok := e.strategyStore.Lookup(e.strategyScopeLocked())
+	cached, ok := e.lookupCachedStrategyLocked()
 	if !ok || cached.ID != bare.ID || desync.IsPassThrough(cached) {
 		t.Fatalf("cache must hold the bare candidate: %+v", cached)
 	}
@@ -425,32 +424,4 @@ func TestStrategyRecoveryCrossGroupRegressionProtection(t *testing.T) {
 			t.Fatalf("alpha should escalate next round: %+v", g)
 		}
 	})
-}
-
-func TestStrategyCacheFallsBackToFingerprintWhenASNUnknown(t *testing.T) {
-	e, _ := localRecoveryEngine(t)
-	win := desync.NativeScanCandidates()[1]
-
-	e.mu.Lock()
-	e.policy.ObserveNetwork(netinfo.Info{ASN: "47524", Fingerprint: "fp-turksat-home"})
-	e.saveCachedStrategyLocked(desync.PassThroughFirst(win), "canary:discord")
-
-	// Simulate next startup where ASN lookup times out ("unknown"), while the
-	// local gateway/NIC fingerprint is unchanged.
-	e.policy.ObserveNetwork(netinfo.Info{ASN: "unknown", Fingerprint: "fp-turksat-home"})
-	got, ok := e.lookupCachedStrategyLocked()
-	e.mu.Unlock()
-
-	if !ok || got.ID != win.ID {
-		t.Fatalf("expected fingerprint fallback cache hit %q, got ok=%v strat=%+v", win.ID, ok, got)
-	}
-
-	// A different network fingerprint must NOT reuse the cached strategy.
-	e.mu.Lock()
-	e.policy.ObserveNetwork(netinfo.Info{ASN: "unknown", Fingerprint: "fp-coffee-shop"})
-	_, otherHit := e.lookupCachedStrategyLocked()
-	e.mu.Unlock()
-	if otherHit {
-		t.Fatal("different fingerprint must not hit cached strategy")
-	}
 }

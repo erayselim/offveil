@@ -40,7 +40,7 @@ source builds: sing-box from the same pinned source and ByeDPI `v0.17.3` (commit
 | ------------ | ------------------------------------------------------------------------------------------------- |
 | Upstream     | https://github.com/hufrea/byedpi                                                                  |
 | Tag          | `v0.17.3` (`7efde1b1296eaaa187b70e951894dde17527489c`)                                            |
-| Patches      | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch`, `byedpi-restore-timeout.patch` (plus Darwin patches on macOS) |
+| Patches      | `byedpi-on-fin-client-close.patch`, `byedpi-hrr-clienthello.patch`, `byedpi-restore-timeout.patch`, `byedpi-response-timeout.patch` (plus Darwin patches on macOS) |
 | Binary       | `ciadpi.exe` / `ciadpi` (local SOCKS desync)                                                      |
 | License file | `offveil-core/third_party/byedpi/LICENSE`                                                         |
 

@@ -1,4 +1,4 @@
-offveil — Apple Silicon release candidate
+offveil for Apple Silicon release candidate
 
 INSTALLATION
 

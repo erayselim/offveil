@@ -1,4 +1,4 @@
-# Secrets and credentials — never commit
+# Secrets and credentials. Never commit.
 .secrets/
 .env
 .env.*
@@ -27,6 +27,7 @@ NOTES.md
 LATER.md
 docs/*-plan.md
 docs/security-review*.md
+docs/vpn-vm-test.md
 .cursor/
 .agents/
 AGENTS.md

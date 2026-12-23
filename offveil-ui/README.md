@@ -1,6 +1,6 @@
 # offveil-ui
 
-Tauri 2 + React desktop client. It does no networking of its own — all protection, probing, split-tunneling, and diagnostics run in `offveil-core` over local IPC ([docs/contracts.md](../docs/contracts.md)).
+Tauri 2 + React desktop client. It does no networking of its own. All protection, probing, split-tunneling, and diagnostics run in `offveil-core` over local IPC ([docs/contracts.md](../docs/contracts.md)).
 
 - **Windows:** named pipe `\\.\pipe\offveil-core`
 - **macOS:** Unix socket `/var/run/offveil/core.sock` (`OFFVEIL_IPC_SOCK` overrides for dev)

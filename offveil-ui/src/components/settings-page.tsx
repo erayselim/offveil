@@ -32,6 +32,12 @@ export function SettingsPage({
   onAutostartToggle,
   autoconnectOn,
   onAutoconnectToggle,
+  notificationsOn,
+  notificationsBlocked,
+  onNotificationsToggle,
+  fullProtectionOn,
+  fullProtectionBusy,
+  onFullProtectionToggle,
   autoCheckOn,
   onAutoCheckToggle,
   autoDownloadOn,
@@ -56,6 +62,12 @@ export function SettingsPage({
   onAutostartToggle: () => void;
   autoconnectOn: boolean;
   onAutoconnectToggle: () => void;
+  notificationsOn: boolean;
+  notificationsBlocked: boolean;
+  onNotificationsToggle: () => void;
+  fullProtectionOn: boolean;
+  fullProtectionBusy: boolean;
+  onFullProtectionToggle: () => void;
   autoCheckOn: boolean;
   onAutoCheckToggle: () => void;
   autoDownloadOn: boolean;
@@ -135,6 +147,22 @@ export function SettingsPage({
       </div>
 
       <div className="pref-row">
+        <label htmlFor="notifications" className="pref-copy">
+          <span className="pref-label">{m.notifications}</span>
+          <span className="pref-hint">
+            {notificationsOn && notificationsBlocked
+              ? m.notificationsBlocked
+              : m.notificationsHint}
+          </span>
+        </label>
+        <Switch
+          id="notifications"
+          checked={notificationsOn}
+          onCheckedChange={() => onNotificationsToggle()}
+        />
+      </div>
+
+      <div className="pref-row">
         <label htmlFor="auto-check" className="pref-copy">
           <span className="pref-label">{m.autoCheckUpdates}</span>
           <span className="pref-hint">{m.autoCheckUpdatesHint}</span>
@@ -155,6 +183,21 @@ export function SettingsPage({
           id="auto-download"
           checked={autoDownloadOn}
           onCheckedChange={() => onAutoDownloadToggle()}
+        />
+      </div>
+
+      <div className="pref-row">
+        <label htmlFor="full-protection" className="pref-copy">
+          <span className="pref-label">{m.fullProtection}</span>
+          <span className="pref-hint" aria-live="polite">
+            {fullProtectionBusy ? m.fullProtectionBusy : m.fullProtectionHint}
+          </span>
+        </label>
+        <Switch
+          id="full-protection"
+          checked={fullProtectionOn}
+          disabled={busy || fullProtectionBusy}
+          onCheckedChange={() => onFullProtectionToggle()}
         />
       </div>
 

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
+	offdns "github.com/erayselim/offveil/offveil-core/internal/dns"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
 	"github.com/erayselim/offveil/offveil-core/internal/policy"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -15,6 +16,8 @@ import (
 
 const (
 	networkCheckInterval   = 30 * time.Second
+	recheckDelay           = 5 * time.Second // between a first failure and the look that confirms it
+	minCheckDelay          = time.Second
 	transportRetryInterval = 2 * time.Minute
 	reclassifyInterval     = 5 * time.Minute
 	groupProbeBudget       = 16 * time.Second
@@ -26,6 +29,10 @@ const (
 	ReasonDNSOnly          = "dns_only_fallback"
 	ReasonDesyncFallback   = "desync_fallback"
 	ReasonDNSPlainFallback = "dns_plain_fallback"
+	ReasonDNSNotSteered    = "dns_not_steered"
+	ReasonDNSPolicy        = "dns_policy_override"
+	ReasonVPN              = "vpn_active"
+	ReasonVPNDNS           = "vpn_dns"
 	ReasonGroup            = "group_unreachable"
 	ReasonRecovering       = "recovering"
 	ReasonComponent        = "component_unavailable"
@@ -100,6 +107,8 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	}
 	if e.dnsInfo != nil && !e.dnsInfo.StubUp {
 		network.Layers.DNS = "down"
+	} else if e.dnsBypassReasonLocked() != "" {
+		network.Layers.DNS = "bypassed"
 	} else if e.dnsPlainFallbackLocked() {
 		network.Layers.DNS = "plain_fallback"
 		if !e.dnsPlainFallbackLogged {
@@ -118,6 +127,7 @@ func (e *Engine) refreshNetworkStatusLocked() {
 			Reason:    e.dnsInfo.Transport,
 		})
 	}
+	e.recordDNSSteeringLocked()
 	switch e.layer {
 	case layerSelective:
 		if e.desyncFallback {
@@ -168,9 +178,15 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	case component != "" && e.componentRequiredLocked(component):
 		network.Reason = ReasonRecovering
 		e.state, e.summary, e.lastError = StateActive, "Yeniden bağlanıyor", nil
-	case e.classification != nil && e.classification.DPI == DPIOffline:
+	case !e.vpn && e.classification != nil && e.classification.DPI == DPIOffline:
 		network.Reason = ReasonOffline
 		e.state, e.summary, e.lastError = StateActive, "Bağlantı yok", nil
+	case e.dnsBypassReasonLocked() != "":
+		network.Reason = e.dnsBypassReasonLocked()
+		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
+	case e.vpn:
+		network.Reason = ReasonVPN
+		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
 	case e.layer == layerFallback:
 		network.Reason = ReasonDNSOnly
 		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
@@ -193,6 +209,40 @@ func (e *Engine) refreshNetworkStatusLocked() {
 			e.targets[i].Outcome = "failed"
 		}
 	}
+}
+
+// dnsBypassReasonLocked is set while the stub runs but the OS resolver does
+// not use it, so names are still answered by the provider's DNS.
+func (e *Engine) dnsBypassReasonLocked() string {
+	if e.dnsInfo == nil || !e.dnsInfo.StubUp {
+		return ""
+	}
+	switch e.dnsInfo.Steering {
+	case offdns.SteeringFailed, offdns.SteeringUnreached:
+		return ReasonDNSNotSteered
+	case offdns.SteeringPolicy:
+		return ReasonDNSPolicy
+	case offdns.SteeringVPN:
+		return ReasonVPNDNS
+	}
+	return ""
+}
+
+// recordDNSSteeringLocked journals each change once.
+func (e *Engine) recordDNSSteeringLocked() {
+	bypassed := ""
+	if e.dnsBypassReasonLocked() != "" {
+		bypassed = e.dnsInfo.Steering
+	}
+	if bypassed == e.dnsBypassLogged {
+		return
+	}
+	event := "steering_failed"
+	if bypassed == "" {
+		event = "steering_restored"
+	}
+	e.dnsBypassLogged = bypassed
+	e.recordFailureLocked(diag.Failure{Component: "dns", Event: event, Reason: bypassed})
 }
 
 func (e *Engine) dnsPlainFallbackLocked() bool {
@@ -228,13 +278,41 @@ func (e *Engine) monitorNetworkSession(generation uint64) {
 	e.mu.Unlock()
 	for {
 		e.checkNetworkSession(generation, time.Now())
-		timer := time.NewTimer(networkCheckInterval)
+		e.mu.Lock()
+		delay := e.nextCheckLocked(time.Now())
+		e.mu.Unlock()
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-e.monitorWake:
+			timer.Stop()
 		case <-timer.C:
 		}
+	}
+}
+
+// nextCheckLocked is how long the monitor may sleep.
+func (e *Engine) nextCheckLocked(now time.Time) time.Duration {
+	next := e.lastPathCheck.Add(networkCheckInterval)
+	if !e.recheckAt.IsZero() && e.recheckAt.Before(next) {
+		next = e.recheckAt
+	}
+	return max(minCheckDelay, min(networkCheckInterval, next.Sub(now)))
+}
+
+// recheckLocked asks for another look at the failing groups before the next
+// regular round.
+func (e *Engine) recheckLocked(at time.Time) {
+	e.recheckAt = at
+	e.wakeMonitorLocked()
+}
+
+func (e *Engine) wakeMonitorLocked() {
+	select {
+	case e.monitorWake <- struct{}{}:
+	default: // a pending wake-up covers this one
 	}
 }
 
@@ -264,70 +342,68 @@ func probeHosts(probe func(string) tunnel.FailSignal, hosts []string) map[string
 	return out
 }
 
-// checkNetworkSession runs one monitor round outside the lifecycle lock.
+// checkNetworkSession runs one monitor round outside the lifecycle lock:
+// either a regular one or, sooner, a second look at the failing groups.
 func (e *Engine) checkNetworkSession(generation uint64, now time.Time) {
 	e.mu.Lock()
-	if !e.currentSessionLocked(generation) || e.strategySwitching || e.groupWork ||
-		(!e.lastPathCheck.IsZero() && now.Sub(e.lastPathCheck) < networkCheckInterval) {
+	regular := e.lastPathCheck.IsZero() || now.Sub(e.lastPathCheck) >= networkCheckInterval
+	confirm := !regular && e.layer == layerSelective && !e.recheckAt.IsZero() && !now.Before(e.recheckAt)
+	if !e.currentSessionLocked(generation) || e.strategySwitching || e.groupWork || !regular && !confirm {
 		e.mu.Unlock()
 		return
 	}
+	e.recheckAt = time.Time{}
 	e.lastPathCheck = now
-	e.monitorRound++
+	e.checkSeq++
+	if regular {
+		e.monitorRound++
+	}
 	switch e.layer {
 	case layerDNS, layerFallback:
 		e.checkDNSLayerLocked(generation, now)
 	case layerSelective:
-		e.checkSelectiveLocked(generation, now)
+		e.checkSelectiveLocked(generation, now, confirm)
 	default:
 		e.mu.Unlock()
 	}
 }
 
 // checkDNSLayerLocked re-measures the network and turns on the TCP layer
-// when filtering appears. Caller holds mu; the function releases it.
+// when filtering appears or the user always wants it. Next to a full-tunnel
+// VPN there is nothing to measure or turn on.
+// Caller holds mu; the function releases it.
 func (e *Engine) checkDNSLayerLocked(generation uint64, now time.Time) {
 	retry := e.layer == layerFallback && e.layerRetries < layerRetryBudget && now.Sub(e.lastLayerTry) >= layerRetryInterval
 	due := e.reclassify || e.lastClassify.IsZero() || now.Sub(e.lastClassify) >= reclassifyInterval
-	if !retry && !due {
+	if e.vpn || !retry && !due {
 		e.mu.Unlock()
 		return
 	}
-	ctx, probe, tls12Probe, quicProbe, controls, groups := e.sessionContextLocked(), e.directProbe, e.directTLS12Probe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked()
-	classify := e.classify
+	measure, canMeasure := e.classifierLocked(), e.directProbe != nil
 	e.mu.Unlock()
 	var result *Classification
-	if due && probe != nil {
-		var value Classification
-		if classify != nil {
-			value = classify(ctx, probe, quicProbe, controls, groups)
-		} else {
-			value = classifyNetworkFull(ctx, probe, tls12Probe, quicProbe, controls, groups)
-		}
+	if due && canMeasure {
+		value := measure()
 		result = &value
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.currentSessionLocked(generation) || e.layer == layerSelective {
-		return
+	if !e.currentSessionLocked(generation) || e.layer == layerSelective || e.strategySwitching || e.vpn {
+		return // a running recovery goes first; the next round measures again
 	}
 	if result != nil {
 		e.applyClassificationLocked(*result)
 	}
-	escalate := e.layer == layerDNS && e.classification != nil && e.classification.DPI == DPIPresent
+	reason := "user"
+	if e.classification != nil && !e.fullProtection {
+		reason = e.classification.DPI
+	}
+	escalate := e.layer == layerDNS && (e.fullProtection || reason == DPIPresent)
 	if escalate || retry {
 		if retry {
 			e.layerRetries++
 		}
-		e.strategySwitching = true
-		e.publishOperationLocked("transport_recovery")
-		err := e.startLayer1Locked(nil)
-		e.strategySwitching = false
-		if err != nil {
-			e.fallbackLocked(err)
-		} else {
-			e.recordFailureLocked(diag.Failure{Component: "engine", Event: "layer_started", Reason: e.classification.DPI})
-		}
+		e.raiseLayerLocked(reason)
 	}
 	e.refreshNetworkStatusLocked()
 	e.publishOperationLocked("")
@@ -335,9 +411,10 @@ func (e *Engine) checkDNSLayerLocked(generation uint64, now time.Time) {
 
 // checkSelectiveLocked probes groups and controls through the gateway, then
 // starts at most one repair: strategy scan, tunnel escalation or revert.
+// A confirming round looks only at groups that just failed.
 // Caller holds mu; the function releases it.
-func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
-	session := e.tun
+func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time, confirm bool) {
+	session, seq, started := e.tun, e.checkSeq, time.Now()
 	if session == nil || !session.Info().Up {
 		e.mu.Unlock()
 		return
@@ -345,7 +422,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	var due []*groupState
 	var targets []groupProbeTarget
 	for _, g := range e.groups {
-		if len(g.Hosts) == 0 {
+		if len(g.Hosts) == 0 || confirm && (g.Failures == 0 || now.Before(g.RetryAfter)) {
 			continue
 		}
 		if g.Kind == ruleset.CanaryPersistent || e.monitorRound%crisisEvery == 1 || g.Failures > 0 {
@@ -356,21 +433,19 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 			targets = append(targets, probeTarget(g))
 		}
 	}
+	if confirm && len(due) == 0 {
+		e.mu.Unlock()
+		return
+	}
 	controls, ctx, probe := e.controlHostsLocked(), e.sessionContextLocked(), e.directProbe
-	recheck := e.reclassify && probe != nil
-	classify, tls12, quic, groups := e.classify, e.directTLS12Probe, e.quicProbe, e.canaryGroupsLocked()
-	fingerprint := e.networkFingerprint
+	recheck := e.reclassify && probe != nil && !confirm
+	measure := e.classifierLocked()
+	fingerprint, helper := e.networkFingerprint, e.des
 	e.mu.Unlock()
 
 	var measured *Classification
 	if recheck {
-		var result Classification
-		if classify != nil {
-			result = classify(ctx, probe, quic, controls, groups)
-		} else {
-			result = classifyNetworkFull(ctx, probe, tls12, quic, controls, groups)
-		}
-		if result.DPI != DPIOffline {
+		if result := measure(); result.DPI != DPIOffline {
 			measured = &result
 		}
 	}
@@ -395,7 +470,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	}
 
 	e.mu.Lock()
-	if !e.currentSessionLocked(generation) || e.tun != session || e.strategySwitching || fingerprint != e.networkFingerprint {
+	if !e.currentSessionLocked(generation) || e.tun != session || e.strategySwitching || fingerprint != e.networkFingerprint || seq != e.checkSeq {
 		e.mu.Unlock()
 		return
 	}
@@ -430,7 +505,8 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 	}
 	// Controls failing only through the gateway point at our own path, not
 	// at the line. Journal it once per episode for support exports.
-	if !offline && !quorum(gatewayControls, controls) {
+	controlsFailed := !quorum(gatewayControls, controls)
+	if !offline && controlsFailed {
 		e.networkFailures++
 		if e.networkFailures == groupFailureThreshold {
 			e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "gateway_controls_failed"})
@@ -446,7 +522,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 			continue
 		}
 		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass), stamp
-		if !offline {
+		if !offline && !confirm { // a second look is not another round
 			g.RecentFailures = (g.RecentFailures << 1) & 31
 			if res.Class != tunnel.FailOK {
 				g.RecentFailures |= 1
@@ -461,7 +537,9 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 			continue
 		}
 		g.OK = false
-		if offline {
+		// An early second look blames the group only while other sites open;
+		// otherwise a short outage of the line would start a scan.
+		if offline || confirm && controlsFailed {
 			continue
 		}
 		g.Failures++
@@ -471,6 +549,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 		if g.Failures < groupFailureThreshold {
 			// A repeating failure can justify a scan, never a tunnel switch by itself.
 			if bits.OnesCount8(g.RecentFailures) < 3 || g.Path != tunnel.PathDesync || e.desyncFallback || now.Sub(g.LastScan) < groupRetryInterval || e.desyncScan != nil {
+				e.recheckLocked(now.Add(time.Since(started) + recheckDelay))
 				continue
 			}
 		}
@@ -486,6 +565,9 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 			action = func() { e.revertGroupSession(generation, id) }
 		}
 	}
+	if !offline {
+		e.confirmStrategyLocked(helper, groupResults)
+	}
 	if action != nil {
 		e.groupWork = true
 	}
@@ -500,11 +582,12 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time) {
 // revertGroupSession tries desync again for a group whose tunnel failed.
 func (e *Engine) revertGroupSession(generation uint64, id string) {
 	e.mu.Lock()
+	e.awaitSwitchLocked()
 	g := e.groupLocked(id)
 	session, ctx := e.tun, e.sessionContextLocked()
 	selective, ok := session.(tunnel.SelectiveSession)
 	if !e.currentSessionLocked(generation) || g == nil || !ok {
-		e.groupWork = false
+		e.endGroupWorkLocked(generation)
 		e.mu.Unlock()
 		return
 	}
@@ -521,8 +604,9 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.groupWork = false
-	if !e.currentSessionLocked(generation) || e.tun != session {
+	owned := e.ownsGatewayLocked(generation, session)
+	e.endGroupWorkLocked(generation)
+	if !owned {
 		return
 	}
 	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)

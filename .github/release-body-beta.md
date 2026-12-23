@@ -1,32 +1,36 @@
 **Download:** [Windows (64-bit)]({{DOWNLOAD_BASE}}/offveil_{{VERSION}}_x64-setup.exe) · [macOS (Apple Silicon)]({{DOWNLOAD_BASE}}/offveil_{{VERSION}}_aarch64.dmg)
 
-> **Beta release.** Stable `1.1.0` and `1.0.x` installs stay on the stable channel; run the installer above to test this beta. Already on `1.1.1-beta.1`, `1.1.1-beta.2`, or `1.1.1-beta.3`? Update directly inside the app via **Settings -> Check for Updates**. Future betas and the `1.1.1` stable release arrive on the same channel.
+> **Beta release.** Stable installs are not offered this version. On an earlier `1.1.1` beta, update from **Settings > Check for Updates**.
 
-### What's new in {{VERSION}}
+### What's new
 
-- **On-demand tray WebView lifecycle:** The panel is no longer kept alive from startup. It is created only when opened, stops status polling while hidden, suspends immediately when dismissed, and closes the WebView 25 seconds later.
-- **Lower idle panel RAM on Windows:** After 8 seconds without interaction on the main screen, offveil requests the WebView2 `LOW` memory target and restores `NORMAL` on pointer, keyboard, scroll, focus, or view changes.
-- **Compact core daemon heap:** Configured `offveil-core` with `GOGC=35` and `GOMEMLIMIT=16 MiB` (explicit env overrides are still honored) and returned temporary startup, stop, and repair spikes to the OS asynchronously via `debug.FreeOSMemory()`.
-- **Rust-side updates and UI prefs:** Moved update checks/downloads and lightweight UI preferences into Rust so tray icon state, locale, theme, and auto-update checks work cleanly even after the WebView is closed.
-- **Windows panel frame flicker fix:** Added a window subclass filter (`panel_frame.rs`) so tao's style rewrites on visibility changes do not flash a native titlebar frame when revealing the panel.
-- **Includes all `1.1.1-beta.1`, `1.1.1-beta.2`, and `1.1.1-beta.3` fixes:** Tiered encrypted DNS failover (alternative DoH and DoT) with plaintext fallback warning, non-blocking DNS recovery, ByeDPI/sing-box patches, scoped QUIC fallback, TLS 1.3 HRR bypass, single-instance enforcement, security hardening, and Go `1.26.12`.
+**Connection**
 
-#### Measured Windows RAM (`WorkingSetPrivate` median)
+- Windows: protection returns by itself after a crash, and a power cut no longer leaves DNS broken.
+- Windows: sites that accept the connection but never reply are retried another way after 3 seconds.
+- Blocked services use the working method on the first try. It is remembered when your local address changes.
+- Short internet drops no longer switch DNS to unencrypted.
+- Printer, NAS and router names work while protection is on.
 
-Single device (Windows 10.0.26200, 12 logical CPUs), 15 consecutive 1-second samples per state, comparing `1.1.1-beta.3` to this build architecture (before the frame-flicker-only patch):
+**VPN**
 
-| State | `1.1.1-beta.3` | New | Change |
-| --- | ---: | ---: | ---: |
-| Disconnected, initial tray | 38.78 MiB | 6.21 MiB | -84% |
-| Connected, tray (+60 s) | 50.57 MiB | 22.57 to 23.56 MiB | -53% to -55% |
-| Connected, panel open (idle, 8 s+) | 133.43 MiB | 40.70 MiB | -69.5% |
-| `offveil-core` (connected, panel open) | 25.68 MiB | 17.50 MiB | -31.9% |
+- With another full-tunnel VPN on, offveil keeps only DNS protection so your traffic stays in that VPN.
+- Fixed: names could stop resolving next to WireGuard on Windows.
 
-Connected tray Private Bytes (+60 s) also dropped from 253.88 MiB to 70.75 MiB (-72.1%). Right after opening or hiding the panel, WebView2 stays alive for up to 25 seconds so memory temporarily peaks around 100 to 147 MiB. macOS measurements have not been taken yet.
+**App**
 
-Windows may show SmartScreen and macOS may ask you to allow an unnotarized app ([Windows guide](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/antivirus.md) · [macOS guide](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/beta-mac.md)). Checksums are in `SHA256SUMS.txt`.
+- The tray or menu bar icon shows the protection state. A notification appears if protection drops or stays limited. You can turn it off in Settings.
+- New setting: **Skip block detection**. Off by default. Try it if some sites don't open.
+- App list changes made during a reconnect are no longer lost.
+- Windows: if another program holds the DNS port, offveil uses another local address or names that program.
 
-Hit a problem? Export a report via **Settings -> Save a support file** (app names, file paths, and public IPs are never included).
+**Security**
+
+- Windows: the WARP key moved from Program Files to a folder only administrators can read.
+
+Hit a problem? [Report it](https://github.com/erayselim/offveil/issues/new/choose) and attach the file from **Settings > Save a support file**. It leaves out app names, file paths and public IPs.
+
+Windows SmartScreen or macOS may warn about the app: [Windows guide](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/antivirus.md) · [macOS guide](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/beta-mac.md). Checksums are in `SHA256SUMS.txt`.
 
 ---
 
@@ -34,30 +38,34 @@ Hit a problem? Export a report via **Settings -> Save a support file** (app name
 
 **İndir:** [Windows (64-bit)]({{DOWNLOAD_BASE}}/offveil_{{VERSION}}_x64-setup.exe) · [macOS (Apple Silicon)]({{DOWNLOAD_BASE}}/offveil_{{VERSION}}_aarch64.dmg)
 
-> **Beta sürümü.** Kararlı `1.1.0` ve `1.0.x` kurulumlarına otomatik gelmez; bu betayı test etmek için yukarıdaki kurucuyu çalıştırın. Halihazırda `1.1.1-beta.1`, `1.1.1-beta.2` veya `1.1.1-beta.3` kuruluysa uygulama içinden (**Ayarlar -> Güncellemeleri denetle**) doğrudan güncelleyebilirsiniz. Sonraki beta sürümleri ve `1.1.1` kararlı sürümü de aynı kanaldan gelir.
+> **Beta sürümü.** Kararlı sürüm kullananlara sunulmaz. Önceki bir `1.1.1` betasındaysanız **Ayarlar > Güncellemeleri denetle** ile güncelleyin.
 
-### {{VERSION}} yenilikleri
+### Yenilikler
 
-- **İsteğe bağlı tepsi WebView yaşam döngüsü:** Panel artık başlangıçta boşuna ayakta tutulmuyor. Yalnızca açıldığında oluşturuluyor, gizliyken durum sorgularını durduruyor, kapatıldığında hemen askıya alınıyor ve 25 saniye sonra WebView tamamen kapatılıyor.
-- **Windows'ta açık panelde daha düşük RAM:** Ana ekranda 8 saniye etkileşim olmadığında WebView2 için `LOW` bellek hedefi isteniyor; fare, klavye, kaydırma, odak veya ekran değişiminde `NORMAL` hedefine dönülüyor.
-- **Daha sıkı core heap limitleri:** `offveil-core` için varsayılan `GOGC=35` ve `GOMEMLIMIT=16 MiB` ayarlandı (elle verilen ortam değişkenleri hâlâ geçerli). Başlatma, durdurma ve onarım sırasındaki geçici artışlar `debug.FreeOSMemory()` ile işletim sistemine geri veriliyor.
-- **Rust tarafında güncelleme ve tercih yönetimi:** Güncelleme denetimi/indirmesi ve temel arayüz tercihleri Rust'a taşındı. Tepsi simgesi, dil, tema ve otomatik güncelleme akışı WebView kapandıktan sonra da kesintisiz çalışıyor.
-- **Windows panel çerçeve titremesi düzeltmesi:** Görünürlük değişiminde tao'nun pencere stillerini yeniden yazması yüzünden anlık beliren native çerçeveyi engellemek için pencere alt sınıf filtresi (`panel_frame.rs`) eklendi.
-- **`1.1.1-beta.1`, `1.1.1-beta.2` ve `1.1.1-beta.3` düzeltmelerini de içerir:** Kademeli şifreli DNS yedeği (alternatif DoH ve DoT) ve şifresiz geçiş uyarısı, bloklamayan DNS toparlanması, ByeDPI/sing-box yamaları, sınırlı QUIC geçişi, TLS 1.3 HRR uyumluluğu, tekil uygulama örneği, güvenlik sertleştirmesi ve Go `1.26.12`.
+**Bağlantı**
 
-#### Windows RAM ölçümleri (`WorkingSetPrivate` medyanı)
+- Windows: çökmeden sonra koruma kendiliğinden döner, elektrik kesintisi DNS'i bozuk bırakmaz.
+- Windows: bağlantıyı kabul edip yanıt vermeyen siteler 3 saniye sonra başka bir yolla denenir.
+- Engelli servislerde çalışan yöntem ilk denemede kullanılır. Yerel adresiniz değişse de hatırlanır.
+- Kısa internet kopmalarında DNS şifresiz moda geçmez.
+- Yazıcı, NAS ve modem adları koruma açıkken de çalışır.
 
-Tek cihazda (Windows 10.0.26200, 12 mantıksal işlemci), her durumda 15 ardışık saniyelik örnek alınarak `1.1.1-beta.3` ile yeni bellek mimarisi karşılaştırıldı (çerçeve düzeltmesi öncesi ölçüm):
+**VPN**
 
-| Durum | `1.1.1-beta.3` | Yeni | Değişim |
-| --- | ---: | ---: | ---: |
-| Bağlantı kapalı, ilk tepsi | 38,78 MiB | 6,21 MiB | -%84 |
-| Bağlantı açık, tepsi (+60 sn) | 50,57 MiB | 22,57–23,56 MiB | -%53 / -%55 |
-| Bağlantı açık, panel açık (boşta, 8 sn+) | 133,43 MiB | 40,70 MiB | -%69,5 |
-| `offveil-core` (bağlantı açık, panel açık) | 25,68 MiB | 17,50 MiB | -%31,9 |
+- Tüm trafiği taşıyan başka bir VPN açıkken offveil yalnızca DNS korumasını çalıştırır, trafiğiniz o VPN'de kalır.
+- Düzeltildi: Windows'ta WireGuard açıkken site adları çözülmeyebiliyordu.
 
-Bağlantı açık tepside (+60 sn) Private Bytes da 253,88 MiB'den 70,75 MiB'ye indi (-%72,1). Panel ilk açıldığında veya gizlendikten sonraki ilk 25 saniyede WebView2 henüz açık olduğu için kullanım geçici olarak ~100–147 MiB bandına çıkar. macOS için henüz ölçüm alınmadı.
+**Uygulama**
 
-Windows'ta SmartScreen, macOS'ta geliştirici uyarısı çıkabilir ([Windows rehberi](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/antivirus.md) · [macOS rehberi](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/beta-mac.md)). Doğrulama özetleri `SHA256SUMS.txt` dosyasındadır.
+- Tepsi veya menü çubuğu simgesi koruma durumunu gösterir. Koruma kapanır veya uzun süre sınırlı kalırsa bildirim gelir. Ayarlar'dan kapatabilirsiniz.
+- Yeni ayar: **Engel algılamayı atla**. Kapalı gelir. Bazı siteler açılmıyorsa deneyin.
+- Yeniden bağlanırken uygulama listesinde yapılan değişiklikler artık kaybolmaz.
+- Windows: DNS portunu başka bir program tutuyorsa offveil başka bir yerel adres kullanır, olmazsa o programın adını gösterir.
 
-Bir sorunla karşılaşırsanız **Ayarlar -> Destek dosyası al** ile kayıt oluşturup paylaşabilirsiniz (uygulama adları, dosya yolları ve genel IP'ler dahil edilmez).
+**Güvenlik**
+
+- Windows: WARP anahtarı, Program Files'tan yalnızca yöneticilerin okuyabildiği bir klasöre taşındı.
+
+[Sorun bildirirken](https://github.com/erayselim/offveil/issues/new/choose) **Ayarlar > Destek dosyası al** ile oluşturduğunuz dosyayı ekleyin. İçinde uygulama adları, dosya yolları ve genel IP adresleri bulunmaz.
+
+Windows SmartScreen veya macOS uyarı gösterebilir: [Windows rehberi](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/antivirus.md) · [macOS rehberi](https://github.com/erayselim/offveil/blob/{{TAG}}/docs/beta-mac.md). Doğrulama özetleri `SHA256SUMS.txt` dosyasındadır.

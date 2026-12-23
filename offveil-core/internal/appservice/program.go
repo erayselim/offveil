@@ -12,11 +12,12 @@ import (
 
 	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 	"github.com/erayselim/offveil/offveil-core/internal/cleanup"
-	"github.com/erayselim/offveil/offveil-core/internal/crashlog"
 	"github.com/erayselim/offveil/offveil-core/internal/diag"
 	"github.com/erayselim/offveil/offveil-core/internal/engine"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
 	"github.com/erayselim/offveil/offveil-core/internal/repair"
+	"github.com/erayselim/offveil/offveil-core/internal/resume"
+	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
 const (
@@ -26,6 +27,8 @@ const (
 	DisplayName = "offveil core"
 	// Description explains the service purpose.
 	Description = "offveil network protection daemon (TUN/DNS/desync/tunnel orchestration)"
+
+	resumeRetryDelay = 5 * time.Second
 )
 
 // Program implements service.Interface.
@@ -88,12 +91,16 @@ func (p *Program) Start(s service.Service) error {
 		if err := appdir.EnsureRoot(); err != nil {
 			slog.Warn("offveil-core: could not harden data dir", "err", err)
 		}
+		if err := tunnel.CleanDataDir(); err != nil {
+			slog.Warn("offveil-core: tunnel data not cleaned", "err", err)
+		}
 		res := repair.LeftoverNetwork()
 		for _, step := range res.Steps {
 			if !step.OK {
 				slog.Warn("offveil-core: boot leftover cleanup step failed", "step", step.Name, "detail", step.Detail)
 			}
 		}
+		p.eng.WithResumeStore(resume.System())
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -112,7 +119,6 @@ func (p *Program) Start(s service.Service) error {
 	exited, accepted := make(chan error, 1), make(chan struct{})
 	go func() {
 		defer p.wg.Done()
-		defer crashlog.Guard()
 		err := p.serveIPC(ctx)
 		exited <- err
 		select {
@@ -122,7 +128,7 @@ func (p *Program) Start(s service.Service) error {
 				// Teardown must run outside the listener goroutine: Stop joins it.
 				go func() {
 					_ = diag.RecordFailure(diag.Failure{Component: "core", Event: "ipc_unavailable", Reason: "listener_exit"})
-					_ = p.Stop(s)
+					p.teardown(p.eng.CrashCleanup)
 					p.exitProcess(1) // SCM can now apply its configured failure recovery.
 				}()
 			}
@@ -145,26 +151,49 @@ func (p *Program) Start(s service.Service) error {
 		p.wg.Wait()
 		return fmt.Errorf("IPC listener readiness timed out")
 	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.resumeProtection(ctx)
+	}()
 	slog.Info("offveil-core started", "service", Name)
 	return nil
 }
 
+// resumeProtection restores protection after a crash. The engine decides
+// whether it is wanted and how many tries are left.
+func (p *Program) resumeProtection(ctx context.Context) {
+	for p.eng.Resume(ctx) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(resumeRetryDelay):
+		}
+	}
+}
+
 func (p *Program) Stop(s service.Service) error {
 	_ = s
+	p.teardown(func(reason string) {
+		_, _ = p.eng.Stop()
+		p.eng.CrashCleanup(reason)
+	})
+	return nil
+}
+
+// teardown releases everything the process owns. stopEngine must leave no DNS
+// or route behind (docs/contracts.md, Lifecycle and cleanup).
+func (p *Program) teardown(stopEngine func(reason string)) {
 	p.stopOnce.Do(func() {
 		if p.cancel != nil {
 			p.cancel()
 		}
 		slog.Info("offveil-core stopping")
-		if st := p.eng.Status(); st.Protection || st.State != engine.StateStopped {
-			_, _ = p.eng.Stop()
-		}
-		p.eng.CrashCleanup("service_stop") // docs/contracts.md §9 — leftover DNS must not blackhole
+		stopEngine("service_stop")
 		_ = p.server.Close()
 		p.wg.Wait()
 		slog.Info("offveil-core stopped")
 	})
-	return nil
 }
 
 // NewService builds a service.Service for this program.

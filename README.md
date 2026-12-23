@@ -16,7 +16,7 @@ One switch. offveil checks what your network actually blocks and turns on only w
 
 ## Download
 
-**[Windows 64-bit](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_x64-setup.exe)** · **[macOS — Apple Silicon](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_aarch64.dmg)**
+**[Windows 64-bit](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_x64-setup.exe)** · **[macOS (Apple Silicon)](https://github.com/erayselim/offveil/releases/download/v1.1.0/offveil_1.1.0_aarch64.dmg)**
 
 Current stable release: **v1.1.0** ([all releases](https://github.com/erayselim/offveil/releases)). Intel Macs are not supported.
 
@@ -24,7 +24,7 @@ Already installed? Update inside the app via **Settings → Check for Updates**.
 
 ### First launch notes
 
-- **Windows:** Installs per-machine to `C:\Program Files\offveil` and registers `offveil-core` as a manual-start service. Because the installer is not Authenticode-signed, SmartScreen will warn you — click **More info → Run anyway**. Windows 11 Smart App Control blocks unsigned apps with no override; we don't ask you to turn it off. Details in [docs/antivirus.md](docs/antivirus.md).
+- **Windows:** Installs per-machine to `C:\Program Files\offveil` and registers `offveil-core` as a manual-start service. Because the installer is not Authenticode-signed, SmartScreen will warn you. Click **More info → Run anyway**. Windows 11 Smart App Control blocks unsigned apps with no override; we don't ask you to turn it off. Details in [docs/antivirus.md](docs/antivirus.md).
 - **macOS:** Drag `offveil.app` to Applications, try opening it, then allow it under **System Settings → Privacy & Security → Open Anyway** (the app is ad-hoc signed, not notarized). Details in [docs/beta-mac.md](docs/beta-mac.md).
 
 ### Verify downloads
@@ -56,7 +56,7 @@ Most bypass tools make you choose between two annoying extremes: either you hand
 offveil is built to stay out of your way:
 
 - **Measures first, touches only what's blocked.** It checks your network before starting extra layers. If DNS is enough, it never even creates a TUN adapter. Unfiltered sites, games, OS updates, banks, and downloads stay on your normal connection.
-- **No `.bat` files or flag hunting.** When an ISP changes how it filters, offveil scans for a working desync strategy automatically and caches it per network — and if local desync can't open a destination, only that group falls back to a tunnel.
+- **No `.bat` files or flag hunting.** When an ISP changes how it filters, offveil scans for a working desync strategy automatically and caches it per network. If local desync can't open a destination, only that group falls back to a tunnel.
 - **Per-app split tunneling that actually works.** Choose **All**, **Only selected**, or **Exclude** from the UI. Child processes (like game launchers or Electron apps) are handled automatically, and list edits apply live without dropping your connection.
 - **Built for daily use, not tinkering.** Native Windows Service and macOS LaunchDaemon, automatic recovery after sleep/wake or Wi-Fi switches, clean teardown on stop, and zero telemetry.
 
@@ -66,12 +66,12 @@ offveil is built to stay out of your way:
 | --- | --- | --- | --- | --- |
 | **Setup** | One switch, desktop UI | CLI flags / `.bat` scripts | CLI + manual proxy config | One switch, desktop UI |
 | **Auto strategy & fallback** | Automatic scan + selective tunnel fallback | Manual preset hunting | Manual flags, no tunnel fallback | Full tunnel always |
-| **Impact on games & downloads** | Direct by default (no ping/speed hit) | Direct, but global WinDivert/packet hooks | Proxy-only (no UDP/non-proxy apps) | Adds latency & routes all traffic |
+| **Impact on games & downloads** | Direct by default; [no clear speed or ping change](docs/network-architecture.md#cost-of-the-tcp-layer) in an early test on a ~50 Mbps line | Direct, but global WinDivert/packet hooks | Proxy-only (no UDP/non-proxy apps) | Adds latency & routes all traffic |
 | **Per-app split tunneling** | Built-in (live updates + child processes) | No | Manual per-app proxy | Limited or paid |
 | **Platforms** | Windows & macOS (Apple Silicon) | Windows (GoodbyeDPI) / Linux-first (Zapret) | Cross-platform CLI | Cross-platform |
 | **Privacy & updates** | Open source, zero telemetry, signed rulesets | Open source, manual updates | Open source, manual updates | Closed source / account or remote exit |
 
-*(offveil builds on top of great open-source tools like ByeDPI and sing-box — the difference is the engine around them that probes, adapts, and recovers automatically.)*
+*(offveil builds on top of great open-source tools like ByeDPI and sing-box. The difference is the engine around them that probes, adapts, and recovers automatically.)*
 
 ## Under the hood
 

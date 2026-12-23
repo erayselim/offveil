@@ -27,16 +27,18 @@ type RPCError struct {
 type Status struct {
 	State string `json:"state"`
 	// Transition distinguishes automatic reconnection from an explicit stop.
-	Transition   string         `json:"transition,omitempty"`
-	Protection   bool           `json:"protection"`
-	Summary      string         `json:"summary"`
-	OutboundHint string         `json:"outbound_hint,omitempty"`
-	Since        *string        `json:"since"`
-	Targets      []TargetStatus `json:"targets"`
-	LastError    *string        `json:"last_error"`
-	Health       string         `json:"health"`
-	Version      string         `json:"version,omitempty"`
-	ContractsVer int            `json:"contracts_version,omitempty"`
+	Transition string `json:"transition,omitempty"`
+	// RecoveryFailed means protection was lost and core will not retry by itself.
+	RecoveryFailed bool           `json:"recovery_failed,omitempty"`
+	Protection     bool           `json:"protection"`
+	Summary        string         `json:"summary"`
+	OutboundHint   string         `json:"outbound_hint,omitempty"`
+	Since          *string        `json:"since"`
+	Targets        []TargetStatus `json:"targets"`
+	LastError      *string        `json:"last_error"`
+	Health         string         `json:"health"`
+	Version        string         `json:"version,omitempty"`
+	ContractsVer   int            `json:"contracts_version,omitempty"`
 	// Capture is TUN diagnostics (optional; UI may ignore).
 	Capture any `json:"capture,omitempty"`
 	// DNS is DoH stub / leak-guard diagnostics.
@@ -141,6 +143,7 @@ const (
 	CodePrivilege      = "privilege"
 	CodeTunFailed      = "tun_failed"
 	CodeEngineFailed   = "engine_failed"
+	CodeDNSPortBusy    = "dns_port_busy"
 	CodeInternal       = "internal"
 	CodeBadRequest     = "bad_request"
 )

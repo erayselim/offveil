@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"syscall"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/netbind"
 )
 
 // classicalDirectCurves keeps direct DPI-classification ClientHellos in one TCP
@@ -88,7 +90,7 @@ func bootstrapDialer(egress string, timeout time.Duration) *net.Dialer {
 			}
 			var bindErr error
 			if err := raw.Control(func(fd uintptr) {
-				bindErr = bindBootstrapSocket(fd, network, iface.Index)
+				bindErr = netbind.Socket(fd, network, iface.Index)
 			}); err != nil {
 				return err
 			}
@@ -111,7 +113,7 @@ func newBootstrapHTTPClient(cfg Config) *http.Client {
 			}
 			var bindErr error
 			if err := raw.Control(func(fd uintptr) {
-				bindErr = bindBootstrapSocket(fd, network, iface.Index)
+				bindErr = netbind.Socket(fd, network, iface.Index)
 			}); err != nil {
 				return err
 			}

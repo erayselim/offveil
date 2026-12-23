@@ -15,6 +15,7 @@
 | Elevated setup (`offveil-core setup`) | Binary planting before elevation | Release builds resolve `offveil-core` strictly from the app's own install/bundle directory (no `OFFVEIL_CORE_PATH` or CWD lookup; symlinks rejected) |
 | App auto-update | Supply chain | HTTPS GitHub Releases + Tauri Ed25519 pubkey; unsigned NSIS still hits SmartScreen/SAC |
 | Ruleset update | Supply chain | Ed25519; unsigned/invalid remote discarded; prod private key only in CI |
+| Tunnel secrets (WARP private key and token, optional Reality credentials, sing-box configs with the selector API secret) | Another local user or a non-elevated program reads them | Kept in `data` under the machine root: `SY` + `BA` only on Windows, `root` with mode `0700` on macOS. A sing-box config is deleted when its process exits and again at service start |
 | Diagnostics | PII leak | Local zip, PII scrub; no telemetry; user attaches it to an issue |
 | Sidecars | GPL/MIT/Wintun terms + extra binaries | SHA-256 pin at fetch; same folder as core |
 
@@ -25,6 +26,25 @@ Any authenticated Windows user on the machine can call `start` / `stop` /
 single-user home PC. It is not a multi-user kiosk design.
 
 Remote (SMB) pipe clients are rejected.
+
+## Tunnel secrets before 1.1.1
+
+Windows releases up to 1.1.1-beta.4 kept the tunnel secrets in
+`C:\Program Files\offveil\data`, which every local user could read. Installing
+a newer version, or starting its service, moves the WARP account to
+`%ProgramData%\offveil\data` and deletes the old files. The key itself is not
+changed by the move, so a program that copied it earlier still has it.
+
+Uninstalling keeps `%ProgramData%\offveil`, still protected, unless "delete
+application data" is selected.
+
+## Local names
+
+Names that belong to the attached network go to its own resolver without
+encryption, as they would without offveil. That resolver, or whoever controls
+the DHCP server, can announce a DNS suffix it does not own. It then sees lookups
+below that suffix, but a public address from it is not believed. It can still
+deny a name or point it at a private address, except for the canary domains.
 
 ## Privacy
 

@@ -20,6 +20,8 @@ func (e *PoisonError) Error() string {
 	return fmt.Sprintf("dns_poison host=%s addr=%s fingerprint=%s via=%s", e.Host, e.Addr, e.ID, e.Via)
 }
 
+const defaultStubIP = "127.0.0.1"
+
 // QueryObserver is called for each stub question name (domain expand).
 // Must not block; engine runs expand work asynchronously.
 type QueryObserver func(host string)
@@ -31,7 +33,9 @@ type Config struct {
 	// Client shares bootstrap DNS answers/connections with the live stub.
 	// The session owns it and closes it during shutdown. Nil creates a client.
 	Client *DoHClient
-	// ListenAddr is the stub bind address (default 127.0.0.1:53).
+	// ListenAddr is the preferred stub address (default 127.0.0.1:53). Windows
+	// moves to another loopback address when the port is taken; Info has the
+	// one in use.
 	ListenAddr string
 	// ApplyLeakGuard rewrites TUN (+ egress) DNS to the stub and restores on Close.
 	// Default false: catch-all NRPT (".") is the primary steering path. Rewriting
@@ -50,6 +54,13 @@ type Config struct {
 	NRPTSuffixes []string
 	// OnQuery observes client lookups for legacy CDN auto-expand (optional).
 	OnQuery QueryObserver
+
+	// PublicSuffixes are never resolved by the local network, whatever DNS
+	// suffix it announces.
+	PublicSuffixes []string
+
+	system *systemSteering
+	lan    func() []lanAdapter
 }
 
 // DefaultConfig returns DoH stub defaults.
@@ -66,7 +77,8 @@ type Info struct {
 	DoHEndpoints   []string `json:"doh_endpoints,omitempty"`
 	StubUp         bool     `json:"stub_up"`
 	LeakGuard      bool     `json:"leak_guard"`
-	NRPT           bool     `json:"nrpt,omitempty"` // Windows NRPT or Darwin networksetup applied
+	NRPT           bool     `json:"nrpt,omitempty"`     // Windows NRPT or Darwin networksetup applied
+	Steering       string   `json:"steering,omitempty"` // checking | ok | failed | unreached | policy | vpn
 	PoisonHits     int      `json:"poison_hits"`
 	PreferredDoH   string   `json:"preferred_doh,omitempty"`
 	IPv4Only       bool     `json:"ipv4_only,omitempty"`

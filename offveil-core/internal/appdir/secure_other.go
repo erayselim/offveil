@@ -64,6 +64,14 @@ func EnsureDir(dir string) error {
 	return RejectReparsePoint(clean)
 }
 
+// EnsurePrivateDir is EnsureDir for secrets: only the owner may enter.
+func EnsurePrivateDir(dir string) error {
+	if err := EnsureDir(dir); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
 // EnsureRoot ensures Root() exists.
 func EnsureRoot() error {
 	return EnsureDir(Root())

@@ -55,7 +55,7 @@ func Start(cfg Config) (Session, error) {
 	}
 	cfg.BinaryPath = bin
 
-	args := BuildArgsBind(cfg.ListenIP, cfg.ListenPort, cfg.Strategy, cfg.ConnIP)
+	args := BuildArgsBind(cfg.ListenIP, cfg.ListenPort, tryFirstForHosts(cfg.Strategy, cfg.BlockedHosts), cfg.ConnIP)
 	stderr := &proc.TailBuffer{}
 	ctx := cfg.Context
 	if ctx == nil {

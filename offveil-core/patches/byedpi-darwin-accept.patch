@@ -24,7 +24,7 @@
 +                    error == ENOBUFS || error == ENOMEM) {
 +                uniperror("accept");
 +                mod_etype(pool, val, 0);
-+                set_timer(pool, val, 100);
++                set_timer(pool, val, 100, TV_DELAY);
 +                return 0;
 +            }
 +#endif

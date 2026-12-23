@@ -74,6 +74,21 @@ func (e *Engine) canarySuffixesLocked() []string {
 	return out
 }
 
+// blockedSuffixesLocked lists the domains of groups measured as filtered on
+// the physical path of the current network.
+func (e *Engine) blockedSuffixesLocked() []string {
+	if e.classification == nil {
+		return nil
+	}
+	var out []string
+	for _, check := range e.classification.Checks {
+		if g := e.groupLocked(check.Group); g != nil && filtered(check.Class) {
+			out = appendUniqueStrings(out, g.Suffixes...)
+		}
+	}
+	return out
+}
+
 func (e *Engine) quicDropExceptSuffixesLocked() []string {
 	seen := map[string]bool{}
 	var out []string
@@ -191,6 +206,7 @@ func (e *Engine) startLayer1Locked(publish func(string)) error {
 		strategy = cached
 	}
 	desCfg.Strategy = desync.PassThroughFirst(strategy)
+	desCfg.BlockedHosts = e.blockedSuffixesLocked()
 	if e.job != nil {
 		desCfg.AssignJob = e.job.Assign
 	}
@@ -353,6 +369,7 @@ func (e *Engine) stopLayer1Locked() {
 	e.tunnelInfo, e.desyncInfo = nil, nil
 	e.tunnelConfig, e.desyncConfig = nil, nil
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
+	e.recheckAt = time.Time{}
 	changed := e.applyIPv4OnlyLocked(false)
 	if e.applyDNSQUICDropLocked(false) {
 		changed = true

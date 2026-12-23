@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1-beta.4",
+  "version": "1.1.1-beta.5",
   "notes": {
-    "tr": "Beta: Bellek kullanımı düşürüldü. Panel yalnızca açıldığında oluşturuluyor ve tepside 25 sn sonra kapanıyor; core bellek limitleri sıkılaştırıldı, güncelleme ve tercih yönetimi Rust tarafına taşındı.",
-    "en": "Beta: Lower memory usage across idle and tray states. The panel WebView is created on demand and closed 25 s after hiding, core heap limits are tighter, and update checks and UI prefs now run in Rust."
+    "tr": "• VPN açıkken trafiğiniz VPN'de kalır\n• Kısa kopmalarda DNS şifresiz moda geçmez\n• Yazıcı ve modem adları çalışır\n• Menü çubuğunda koruma durumu ve bildirimler\n• Yeni ayar: Engel algılamayı atla",
+    "en": "• Traffic stays in your VPN when one is on\n• Short drops no longer unencrypt DNS\n• Printer and router names work\n• Protection state in the menu bar, notifications\n• New setting: Skip block detection"
   }
 }

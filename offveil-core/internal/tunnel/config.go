@@ -137,7 +137,7 @@ func BuildSingBoxConfig(provider ProviderID, warp *WARPProfile, reality *Reality
 
 // BuildSingBox produces SOCKS + optional TUN inbound. TUN uses auto_route with
 // route_address only (never 0.0.0.0/0). Empty TUN CIDRs become split-default
-// (0.0.0.0/1 + 128.0.0.0/1) for local HTTPS desync — not full WARP.
+// (0.0.0.0/1 + 128.0.0.0/1) for local HTTPS desync, not full WARP.
 func BuildSingBox(p BuildParams) (*SingBoxBuild, error) {
 	if p.Selective && !p.ProviderOnly {
 		return buildSelectiveConfig(p)

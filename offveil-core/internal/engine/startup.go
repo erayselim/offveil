@@ -40,6 +40,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.state, e.summary = StateStarting, "Bağlanıyor"
 	e.beginSessionLocked()
 	e.lastError = nil
+	e.recoveryFailed = false
 	e.lastProbe = nil
 	e.failureKey = ""
 	e.resetRecoveryLocked()
@@ -50,6 +51,8 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.networkFailures, e.lastTransportRetry = 0, time.Time{}
 	e.networkCheck = nil
 	e.layer, e.layerReason, e.layerRetries, e.layerCleanup = "", "", 0, false
+	e.fullProtection = loadFullProtection()
+	e.vpn, e.vpnMissed = false, 0
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
 	e.dnsIPv4Only, e.dnsQUICDropAll, e.dnsQUICDropSuffixes, e.dnsQUICDropExcept = false, false, nil, nil
 	e.classification, e.lastClassify, e.reclassify = nil, time.Time{}, false
@@ -160,6 +163,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	dnsCfg.Context = e.sessionContextLocked()
 	dnsCfg.Client, dnsCfg.ApplyLeakGuard = doh, false
 	dnsCfg.NRPTSuffixes = []string{offdns.NRPTCatchAll}
+	dnsCfg.PublicSuffixes = e.canarySuffixesLocked()
 	// Observation never triggers speculative probes or sibling-host expansion.
 	// It also never waits for the engine lock on a system DNS request.
 	dnsCfg.OnQuery = e.observeDNSQuery
@@ -174,7 +178,12 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 		if err == nil {
 			err = fmt.Errorf("resolver returned no session")
 		}
-		return fail(ipc.CodeEngineFailed, fmt.Errorf("dns: %w", err))
+		code := ipc.CodeEngineFailed
+		var busy *offdns.PortBusyError
+		if errors.As(err, &busy) && busy.Program != "" {
+			code = ipc.CodeDNSPortBusy
+		}
+		return fail(code, fmt.Errorf("dns: %w", err))
 	}
 	dnsSession := e.dns
 	e.cleanup.Register("dns", func() error {
@@ -185,6 +194,7 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	})
 	dnsInfo := dnsSession.Info()
 	e.dnsInfo = &dnsInfo
+	dnsCfg.ListenAddr = dnsInfo.ListenAddr // a restarted resolver should come back there
 	publish("classify")
 	lookup := e.networkLookupLocked(false)
 	identityCh := make(chan netinfo.Info, 1)
@@ -202,7 +212,9 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	e.directProbe = newDirectProbe(egress, resolve)
 	e.directTLS12Probe = newDirectTLS12Probe(egress, resolve)
 	e.quicProbe = newDirectQUICProbe(egress, e.doh, resolve)
-	e.classifyNowLocked()
+	if !e.followVPNLocked() {
+		e.classifyNowLocked()
+	}
 
 	var identity netinfo.Info
 	select {
@@ -225,7 +237,8 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 	}
 	e.ensureSplitStoreLocked()
 
-	if e.classification.DPI == DPINone {
+	// Asked again: the VPN may have connected during the measurement.
+	if e.followVPNLocked() || e.classification.DPI == DPINone && !e.fullProtection {
 		e.layer = layerDNS
 	} else if err := e.startLayer1Locked(publish); err != nil {
 		if errors.Is(err, context.Canceled) || e.sessionContextLocked().Err() != nil {
@@ -250,13 +263,21 @@ func (e *Engine) startLocked(mode string) (*ipc.Status, *ipc.RPCError) {
 // classifyNowLocked measures the physical network. It holds the lifecycle
 // lock for at most classifyBudget; Status readers use the published snapshot.
 func (e *Engine) classifyNowLocked() {
-	var result Classification
-	if e.classify != nil {
-		result = e.classify(e.sessionContextLocked(), e.directProbe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
-	} else {
-		result = classifyNetworkFull(e.sessionContextLocked(), e.directProbe, e.directTLS12Probe, e.quicProbe, e.controlHostsLocked(), e.canaryGroupsLocked())
+	e.applyClassificationLocked(e.classifierLocked()())
+}
+
+// classifierLocked captures one measurement of the physical network, so it can
+// run without the lifecycle lock.
+func (e *Engine) classifierLocked() func() Classification {
+	ctx, classify := e.sessionContextLocked(), e.classify
+	direct, tls12, quic := e.directProbe, e.directTLS12Probe, e.quicProbe
+	controls, groups := e.controlHostsLocked(), e.canaryGroupsLocked()
+	return func() Classification {
+		if classify != nil {
+			return classify(ctx, direct, quic, controls, groups)
+		}
+		return classifyNetworkFull(ctx, direct, tls12, quic, controls, groups)
 	}
-	e.applyClassificationLocked(result)
 }
 
 func (e *Engine) applyClassificationLocked(result Classification) {

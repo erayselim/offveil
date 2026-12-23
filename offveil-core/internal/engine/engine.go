@@ -22,6 +22,7 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/probe"
 	"github.com/erayselim/offveil/offveil-core/internal/proc"
 	"github.com/erayselim/offveil/offveil-core/internal/repair"
+	"github.com/erayselim/offveil/offveil-core/internal/resume"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 	"github.com/erayselim/offveil/offveil-core/internal/splittunnel"
 	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
@@ -89,7 +90,8 @@ type Engine struct {
 	lastProbe         *probe.Report
 	desyncScan        *desync.ScanResult
 	tunnelFallback    *tunnel.Info
-	strategySwitching bool
+	strategySwitching bool          // one owner at a time replaces the gateway or its helpers
+	switchDone        chan struct{} // closed when that owner finishes; nil without waiters
 	extraProbeHosts   []string
 	rulesetSnap       *ruleset.Snapshot
 
@@ -109,11 +111,16 @@ type Engine struct {
 	runProbe     ProbeFunc
 	lookupNet    NetInfoFunc
 	runRepair    RepairFunc
-	loadRuleset  func(ctx context.Context) (ruleset.Snapshot, error)
+	resume       resume.Store
+	// recoveryFailed: protection was lost and nothing here will retry it.
+	recoveryFailed bool
+	loadRuleset    func(ctx context.Context) (ruleset.Snapshot, error)
 
 	strategyStore *desync.StrategyStore
 	scanDesync    desync.ScanFunc
 
+	// Taken before mu so waiting split-tunnel changes apply in arrival order.
+	splitMu      sync.Mutex
 	splitStore   *splittunnel.Store
 	splitTracker *splittunnel.Tracker
 	splitScanner splittunnel.ProcessScanner
@@ -157,8 +164,11 @@ type Engine struct {
 	lastClassify     time.Time
 	reclassify       bool
 	groups           []*groupState
-	groupWork        bool
+	groupWork        bool // a strategy scan or a tunnel attempt for one group is running
 	monitorRound     int
+	recheckAt        time.Time     // failing groups are looked at again then; zero when none
+	checkSeq         uint64        // newest monitor round; older ones discard their results
+	monitorWake      chan struct{} // tells the monitor loop that the next check moved closer
 	directProbe      DirectProbe
 	directTLS12Probe DirectProbe
 	quicProbe        DirectProbe
@@ -171,11 +181,20 @@ type Engine struct {
 	dnsQUICDropSuffixes    []string
 	dnsQUICDropExcept      []string
 	dnsPlainFallbackLogged bool
+	dnsBypassLogged        string // Info.Steering last journaled as failing
+
+	// The user's "always full protection" choice, as applied to this session.
+	fullMu         sync.Mutex // taken before mu so waiting changes apply in arrival order
+	fullProtection bool
+
+	vpn       bool // a full-tunnel VPN is connected: no TCP layer
+	vpnMissed int  // looks in a row that did not find it
 
 	forceLayer    func() bool
 	classify      ClassifyFunc
 	prepareTunnel TunnelPrepareFunc
 	takeSnapshot  func() (*capture.Snapshot, error)
+	detectVPN     func() (bool, error) // nil means there is none
 	closeOrphan   func() error
 	flushDNS      func()
 
@@ -201,6 +220,12 @@ func (e *Engine) WithTunnelPrepare(fn TunnelPrepareFunc) *Engine {
 // WithSnapshot overrides the physical adapter snapshot used for rebinding (unit tests).
 func (e *Engine) WithSnapshot(fn func() (*capture.Snapshot, error)) *Engine {
 	e.takeSnapshot = fn
+	return e
+}
+
+// WithVPNCheck overrides full-tunnel VPN detection; nil disables it (unit tests).
+func (e *Engine) WithVPNCheck(fn func() (bool, error)) *Engine {
+	e.detectVPN = fn
 	return e
 }
 
@@ -235,8 +260,10 @@ func New(reg *cleanup.Registry) *Engine {
 		forceLayer:   forcedTCPLayer,
 		closeOrphan:  capture.CloseOrphanAdapter,
 		takeSnapshot: capture.TakeSnapshot,
+		detectVPN:    capture.FullTunnelVPN,
 		flushDNS:     offdns.FlushResolverCache,
 		targets:      networkTargets("none", false),
+		monitorWake:  make(chan struct{}, 1),
 	}
 	e.publishOperationLocked("")
 	return e
@@ -296,6 +323,13 @@ func (e *Engine) WithRepair(fn RepairFunc) *Engine {
 	return e
 }
 
+// WithResumeStore keeps the "protection should be on" mark outside the process.
+// Without a store protection never comes back on its own.
+func (e *Engine) WithResumeStore(store resume.Store) *Engine {
+	e.resume = store
+	return e
+}
+
 // WithSplitTunnelStore overrides split-tunnel config persistence (unit tests).
 func (e *Engine) WithSplitTunnelStore(store *splittunnel.Store) *Engine {
 	e.splitStore = store
@@ -314,7 +348,11 @@ func (e *Engine) Start(mode string) (*ipc.Status, *ipc.RPCError) {
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
 	e.healing = false
-	return e.startLocked(mode)
+	st, err := e.startLocked(mode)
+	if err == nil {
+		e.markWantedLocked()
+	}
+	return st, err
 }
 
 // Stop ends protection and runs cleanup hooks.
@@ -324,6 +362,7 @@ func (e *Engine) Stop() (*ipc.Status, *ipc.RPCError) {
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
 	e.healing = false
+	e.clearWantedLocked()
 	return e.stopLocked()
 }
 
@@ -358,7 +397,7 @@ func (e *Engine) stopLocked() (*ipc.Status, *ipc.RPCError) {
 	e.doh = nil
 	e.cap, e.dns, e.des, e.tun, e.job = nil, nil, nil, nil, nil
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
-	e.dnsPlainFallbackLogged = false
+	e.dnsPlainFallbackLogged, e.dnsBypassLogged = false, ""
 	e.expandSeen = nil
 	e.targets = networkTargets("none", false)
 	e.networkCheck = nil
@@ -373,6 +412,7 @@ func (e *Engine) Repair() (*ipc.RepairResult, *ipc.RPCError) {
 	defer e.mu.Unlock()
 	e.lifecycleGeneration++
 	e.healing = false
+	e.clearWantedLocked()
 	if e.protection || e.state != StateStopped {
 		if _, err := e.stopLocked(); err != nil && err.Code != ipc.CodeNotRunning {
 			return &ipc.RepairResult{Status: e.statusLocked()}, err
@@ -398,7 +438,8 @@ func (e *Engine) Repair() (*ipc.RepairResult, *ipc.RPCError) {
 	return &ipc.RepairResult{Status: status, Steps: steps}, nil
 }
 
-// CrashCleanup runs best-effort teardown (service stop, panic recovery, SIGINT).
+// CrashCleanup runs best-effort teardown (service stop, listener loss). It
+// leaves the resume mark alone: only Stop and Repair mean protection is unwanted.
 func (e *Engine) CrashCleanup(reason string) {
 	e.cancelActiveSession()
 	e.mu.Lock()
@@ -431,7 +472,7 @@ func (e *Engine) CrashCleanup(reason string) {
 	e.desyncInfo = nil
 	e.tunnelInfo = nil
 	e.desyncFallback, e.lastDesyncRetry = false, time.Time{}
-	e.dnsPlainFallbackLogged = false
+	e.dnsPlainFallbackLogged, e.dnsBypassLogged = false, ""
 	e.lastProbe = nil
 	e.doh = nil
 	e.state = StateStopped
@@ -619,20 +660,23 @@ func (e *Engine) statusLocked() *ipc.Status {
 		network = &value
 	}
 	st := &ipc.Status{
-		State:        e.state,
-		Protection:   e.protection,
-		Summary:      e.summary,
-		OutboundHint: hint,
-		Since:        since,
-		Targets:      targets,
-		LastError:    e.lastError,
-		Health:       e.healthLocked(),
-		Version:      version.Version,
-		ContractsVer: version.ContractsVersion,
-		Network:      network,
+		State:          e.state,
+		RecoveryFailed: e.recoveryFailed,
+		Protection:     e.protection,
+		Summary:        e.summary,
+		OutboundHint:   hint,
+		Since:          since,
+		Targets:        targets,
+		LastError:      e.lastError,
+		Health:         e.healthLocked(),
+		Version:        version.Version,
+		ContractsVer:   version.ContractsVersion,
+		Network:        network,
 	}
 	if e.healing {
 		st.Transition = "network_heal"
+	} else if e.searchingPathLocked() {
+		st.Transition = "path_search"
 	} else if e.strategySwitching {
 		st.Transition = "transport_recovery"
 	} else if network != nil && network.Reason == ReasonRecovering {

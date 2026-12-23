@@ -21,6 +21,7 @@ import (
 	"github.com/erayselim/offveil/offveil-core/internal/desync"
 	"github.com/erayselim/offveil/offveil-core/internal/ipc"
 	"github.com/erayselim/offveil/offveil-core/internal/repair"
+	"github.com/erayselim/offveil/offveil-core/internal/resume"
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
 	"github.com/erayselim/offveil/offveil-core/internal/sidecar"
 	"github.com/erayselim/offveil/offveil-core/internal/support"
@@ -208,8 +209,14 @@ func configureDaemonMemory() {
 	}
 }
 
+func startCrashLog() {
+	if err := crashlog.Start(); err != nil {
+		slog.Warn("crash traces are not saved", "err", err)
+	}
+}
+
 func runService() error {
-	defer crashlog.Guard()
+	startCrashLog()
 	configureDaemonMemory()
 	p := appservice.NewProgram()
 	svc, err := appservice.NewService(p)
@@ -220,6 +227,7 @@ func runService() error {
 }
 
 func runInteractive() error {
+	startCrashLog()
 	configureDaemonMemory()
 	p := appservice.NewProgram()
 	svc, err := appservice.NewService(p)
@@ -292,17 +300,27 @@ func mustServiceControl(action string) {
 		if opErr == nil {
 			afterUninstall()
 		}
+		forgetProtection()
 		leftoverNetworkCleanup()
 	case "start":
 		opErr = startService(svc)
 	case "stop":
 		opErr = stopService(svc)
+		forgetProtection()
 	}
 	if opErr != nil {
 		slog.Error(action, "err", opErr)
 		os.Exit(1)
 	}
 	fmt.Printf("%s: ok (%s)\n", action, appservice.Name)
+}
+
+// forgetProtection covers a core that had already crashed when it was told to
+// stop: no process was left to clear the mark.
+func forgetProtection() {
+	if err := resume.System().Clear(); err != nil {
+		slog.Warn("resume mark not cleared", "err", err)
+	}
 }
 
 func mustSetup() {

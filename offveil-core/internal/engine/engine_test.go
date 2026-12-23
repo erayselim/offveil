@@ -52,7 +52,7 @@ func newTestEngine(t *testing.T) *engine.Engine {
 	t.Setenv("OFFVEIL_DESYNC_CACHE", t.TempDir())
 	t.Setenv("OFFVEIL_NETWORK_BG", "0")
 	uniquePolicyCache(t)
-	eng := engine.New(cleanup.NewRegistry()).
+	eng := engine.New(cleanup.NewRegistry()).WithVPNCheck(nil).
 		WithCaptureStart(func(cfg capture.Config) (capture.Session, error) {
 			return capture.NewFakeSession(capture.Info{AdapterName: capture.AdapterName, Egress: &capture.EgressInfo{Name: "Ethernet", IfIndex: 12, IPv4: "192.0.2.10"}}), nil
 		}).
@@ -210,6 +210,33 @@ func TestStartupBuildsSelectiveGateway(t *testing.T) {
 	}
 	if !dnsSession.IPv4Only() {
 		t.Fatal("TCP layer must keep protected traffic on IPv4")
+	}
+}
+
+func TestStartupNamesBlockedGroupsToHelper(t *testing.T) {
+	groups := ruleset.MustLoadEmbedded().Doc.Canaries
+	if len(groups) < 2 {
+		t.Fatal("ruleset needs two groups")
+	}
+	var got []string
+	eng := newTestEngine(t).
+		WithClassifier(func(context.Context, engine.DirectProbe, engine.DirectProbe, []string, []ruleset.CanaryGroup) engine.Classification {
+			return engine.Classification{DPI: engine.DPIPresent, Checks: []engine.HostCheck{
+				{Host: "control.example.test", Class: "timeout"},
+				{Host: groups[0].ProbeHosts[0], Group: groups[0].ID, Class: "timeout"},
+				{Host: groups[0].ProbeHosts[0], Group: groups[0].ID, Class: "timeout", Path: "direct_tls12"},
+				{Host: groups[1].ProbeHosts[0], Group: groups[1].ID, Class: "ok"},
+			}}
+		}).
+		WithDesyncStart(func(cfg desync.Config) (desync.Session, error) {
+			got = cfg.BlockedHosts
+			return desync.NewFakeSession(desync.Info{}), nil
+		})
+	if _, rpcErr := eng.Start("auto"); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if !reflect.DeepEqual(got, groups[0].DomainSuffix) {
+		t.Fatalf("only the group measured as blocked may skip the untouched attempt: %v", got)
 	}
 }
 

@@ -146,9 +146,13 @@ func (e *Engine) SplitTunnel() splittunnel.Config {
 // When protection is stopped or DNS-only, cfg is saved for the next session.
 // When the selective gateway is active, mode transitions rebuild the gateway
 // cleanly while same-mode app list updates hot-reload the rule set and sync
-// open connections without tearing down the TUN adapter.
+// open connections without tearing down the TUN adapter. A change that arrives
+// during a recovery waits for it, so the stored mode is always the running one.
 func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, error) {
+	e.splitMu.Lock()
+	defer e.splitMu.Unlock()
 	e.mu.Lock()
+	e.awaitSwitchLocked()
 	store := e.ensureSplitStoreLocked()
 	if store == nil {
 		opened, err := splittunnel.OpenStore("")
@@ -172,7 +176,7 @@ func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, err
 		return prevCfg, err
 	}
 
-	if !e.protection || e.layer != layerSelective || e.tun == nil || e.tunnelConfig == nil {
+	if !e.protection || e.layer != layerSelective || e.tunnelConfig == nil {
 		e.publishOperationLocked("")
 		e.mu.Unlock()
 		return nextCfg, nil
@@ -224,15 +228,25 @@ func (e *Engine) SetSplitTunnel(cfg splittunnel.Config) (splittunnel.Config, err
 		e.tunnelConfig.SplitRuleSetPath = ruleSetPath
 	}
 
-	ctx := e.sessionContextLocked()
-	if e.splitTracker == nil {
-		e.syncSplitTrackerLocked(prevCfg, ruleSetPath)
+	gatewayUp := func() bool { return e.tun != nil && e.tun.Info().Up }
+	if gatewayUp() {
+		if e.splitTracker == nil {
+			e.syncSplitTrackerLocked(prevCfg, ruleSetPath)
+		}
+		if e.splitTracker == nil {
+			return rollback(fmt.Errorf("split tracker unavailable"))
+		}
+		_, err := e.splitTracker.UpdateConfig(e.sessionContextLocked(), nextCfg)
+		if err != nil && gatewayUp() {
+			return rollback(err)
+		}
 	}
-	if e.splitTracker == nil {
-		return rollback(fmt.Errorf("split tracker unavailable"))
-	}
-	if _, writeErr := e.splitTracker.UpdateConfig(ctx, nextCfg); writeErr != nil {
-		return rollback(writeErr)
+	if !gatewayUp() {
+		// Nobody can confirm the list now; the recovered gateway loads it.
+		e.stopSplitTrackerLocked()
+		if err := splittunnel.WriteRuleSetFile(ruleSetPath, nextCfg, nil); err != nil {
+			return rollback(err)
+		}
 	}
 
 	e.publishOperationLocked("")
