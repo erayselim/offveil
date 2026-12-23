@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1-beta.4",
+  "version": "1.1.1-beta.5",
   "notes": {
-    "tr": "Beta: Bellek kullanımı düşürüldü. Panel yalnızca açıldığında oluşturuluyor ve tepside 25 sn sonra kapanıyor; core bellek limitleri sıkılaştırıldı, güncelleme ve tercih yönetimi Rust tarafına taşındı. Windows'ta panel açılışındaki çerçeve titremesi düzeltildi.",
-    "en": "Beta: Lower memory usage across idle and tray states. The panel WebView is created on demand and closed 25 s after hiding, core heap limits are tighter, and update checks and UI prefs now run in Rust. Fixed a brief native frame flicker on Windows when revealing the panel."
+    "tr": "• Çökmeden sonra koruma kendiliğinden döner\n• Yanıt vermeyen siteler başka yolla denenir\n• VPN açıkken trafiğiniz VPN'de kalır\n• Kısa kopmalarda DNS şifresiz moda geçmez\n• Yazıcı ve modem adları çalışır\n• Tepside koruma durumu ve bildirimler\n• Yeni ayar: Engel algılamayı atla\n• WARP anahtarı korumalı klasörde",
+    "en": "• Protection returns after a crash\n• Silent sites are retried another way\n• Traffic stays in your VPN when one is on\n• Short drops no longer unencrypt DNS\n• Printer and router names work\n• Protection state in the tray, notifications\n• New setting: Skip block detection\n• WARP key moved to a protected folder"
   }
 }
