@@ -51,7 +51,7 @@ jobs:
           go run ./cmd/offveil-core check-payload
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:OFFVEIL_BYEDPI_TEST = (Resolve-Path ./third_party/byedpi/ciadpi.exe).Path
-          go test ./internal/desync -run '^TestNativeNewStrategiesPreserveVerifiedTLS$'
+          go test ./internal/desync -run '^TestNative(NewStrategies|Silent|Slow|Reset|Blocked)'
 
   ui:
     name: windows-ui

@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Installer,
     [Parameter(Mandatory = $true)][string]$ExpectedVersion,
-    [string]$PriorTag = 'v1.0.3'
+    [string[]]$PriorTags = @('v1.0.3', 'v1.1.0', 'v1.1.1-beta.4')
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -80,25 +80,31 @@ function Uninstall-Package {
     throw 'Uninstall left the core service registered'
 }
 
-$priorVersion = $PriorTag.TrimStart('v')
-$priorName = "offveil_{0}_x64-setup.exe" -f $priorVersion
 $priorDir = Join-Path $env:RUNNER_TEMP 'offveil-prior-installer'
 New-Item -ItemType Directory -Force -Path $priorDir | Out-Null
-Invoke-CheckedNative 'gh' @('release', 'download', $PriorTag, '--repo', $env:GITHUB_REPOSITORY,
-    '--pattern', $priorName, '--pattern', "$priorName.sig", '--dir', $priorDir)
-$priorPath = Join-Path $priorDir $priorName
-Invoke-CheckedNative 'node' @((Join-Path $PSScriptRoot 'release.cjs'), 'verify-updater', $priorPath, "$priorPath.sig")
+$priors = foreach ($tag in $PriorTags) {
+    $version = $tag.TrimStart('v')
+    $name = "offveil_{0}_x64-setup.exe" -f $version
+    $path = Join-Path $priorDir $name
+    Invoke-CheckedNative 'gh' @('release', 'download', $tag, '--repo', $env:GITHUB_REPOSITORY,
+        '--pattern', $name, '--pattern', "$name.sig", '--dir', $priorDir) | Out-Host
+    Invoke-CheckedNative 'node' @((Join-Path $PSScriptRoot 'release.cjs'), 'verify-updater', $path, "$path.sig") | Out-Host
+    [pscustomobject]@{ Tag = $tag; Version = $version; Path = $path }
+}
 Invoke-CheckedNative 'node' @((Join-Path $PSScriptRoot 'release.cjs'), 'verify-updater', $installerPath, "$installerPath.sig")
 try {
     Install-Package $installerPath
     Assert-Installation $ExpectedVersion $true
     Uninstall-Package
-    Install-Package $priorPath
-    Assert-Installation $priorVersion $false
-    Install-Package $installerPath
-    Assert-Installation $ExpectedVersion $true
-    Uninstall-Package
-    Write-Host "Clean install and $PriorTag -> v$ExpectedVersion upgrade passed."
+    Write-Host 'Clean install passed.'
+    foreach ($prior in $priors) {
+        Install-Package $prior.Path
+        Assert-Installation $prior.Version $false
+        Install-Package $installerPath
+        Assert-Installation $ExpectedVersion $true
+        Uninstall-Package
+        Write-Host "$($prior.Tag) -> v$ExpectedVersion upgrade passed."
+    }
 } finally {
     if ($script:ownsInstallation -and (Test-Path -LiteralPath $uninstaller)) {
         try { Uninstall-Package } catch { Write-Warning "Installer test cleanup: $_" }
