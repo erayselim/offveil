@@ -10,6 +10,7 @@ import (
 
 	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 	"github.com/erayselim/offveil/offveil-core/internal/appservice"
+	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
 func elevateIfNeeded(string) error { return nil }
@@ -19,6 +20,10 @@ func prepareServiceInstall() error { return nil }
 func afterInstall() {
 	if err := appdir.EnsureRoot(); err != nil {
 		slog.Warn("setup: could not harden ProgramData dir", "err", err)
+	}
+	// The service is demand-start; do not leave old secrets readable until then.
+	if err := tunnel.MigrateDataDir(); err != nil {
+		slog.Warn("setup: tunnel data not moved", "err", err)
 	}
 }
 

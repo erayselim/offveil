@@ -264,9 +264,10 @@ func probeGroups(session tunnel.Session, targets []groupProbeTarget) map[string]
 // rebuilt once; other traffic keeps working on desync meanwhile.
 func (e *Engine) escalateGroupSession(generation uint64, id string) {
 	e.mu.Lock()
+	e.awaitSwitchLocked()
 	g := e.groupLocked(id)
 	if !e.currentSessionLocked(generation) || g == nil || e.tun == nil || e.layer != layerSelective {
-		e.groupWork = false
+		e.endGroupWorkLocked(generation)
 		e.mu.Unlock()
 		return
 	}
@@ -293,9 +294,9 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		if inCooldown {
 			e.mu.Lock()
 			if e.currentSessionLocked(generation) {
-				g.Unreachable, e.groupWork = true, false
+				g.Unreachable = true
 				e.refreshNetworkStatusLocked()
-				e.publishOperationLocked("")
+				e.endGroupWorkLocked(generation)
 			}
 			e.mu.Unlock()
 			return
@@ -304,17 +305,17 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		provider, profile, trials, err := prepare(pctx, cfg, scope)
 		cancel()
 		e.mu.Lock()
-		if !e.currentSessionLocked(generation) || e.tun != session {
-			e.groupWork = false
+		if !e.ownsGatewayLocked(generation, session) {
+			e.endGroupWorkLocked(generation)
 			e.mu.Unlock()
 			return
 		}
 		e.tunnelTrials = trials
 		if err != nil || provider == "" {
 			e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "tunnel_unavailable", Target: id, Reason: diag.Scrub(errText(err))})
-			g.Unreachable, e.groupWork = true, false
+			g.Unreachable = true
 			e.refreshNetworkStatusLocked()
-			e.publishOperationLocked("")
+			e.endGroupWorkLocked(generation)
 			e.mu.Unlock()
 			return
 		}
@@ -323,9 +324,9 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		next.GroupPaths = e.groupPathsLocked()
 		next.GroupPaths[id] = tunnel.PathTunnel
 		if !e.rebuildGatewayLocked(next) {
-			g.Unreachable, e.groupWork = true, false
+			g.Unreachable = true
 			e.refreshNetworkStatusLocked()
-			e.publishOperationLocked("")
+			e.endGroupWorkLocked(generation)
 			e.mu.Unlock()
 			return
 		}
@@ -334,9 +335,15 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 		e.mu.Unlock()
 	} else if err := selective.SetGroupPath(ctx, id, tunnel.PathTunnel); err != nil {
 		e.mu.Lock()
+		if !e.ownsGatewayLocked(generation, session) {
+			e.endGroupWorkLocked(generation)
+			e.mu.Unlock()
+			return
+		}
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_switch_failed", Target: id, Reason: diag.Scrub(err.Error())})
-		g.Unreachable, e.groupWork = true, false
+		g.Unreachable = true
 		e.refreshNetworkStatusLocked()
+		e.endGroupWorkLocked(generation)
 		e.mu.Unlock()
 		return
 	}
@@ -351,8 +358,9 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.groupWork = false
-	if !e.currentSessionLocked(generation) || e.tun != session {
+	owned := e.ownsGatewayLocked(generation, session)
+	e.endGroupWorkLocked(generation)
+	if !owned {
 		return
 	}
 	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = path, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
@@ -374,13 +382,14 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 }
 
 // rebuildGatewayLocked replaces the gateway with next and restores the
-// previous configuration if the new one cannot attach. Caller holds mu.
+// previous configuration if the new one cannot attach. Caller holds mu and
+// has made sure that no other switch is running (awaitSwitchLocked).
 func (e *Engine) rebuildGatewayLocked(next tunnel.Config) bool {
 	previous := e.tunnelConfig
 	e.stopSplitTrackerLocked()
 	e.strategySwitching = true
 	e.publishOperationLocked("transport_recovery")
-	defer func() { e.strategySwitching = false }()
+	defer e.endSwitchLocked()
 	if e.tun != nil {
 		_ = e.tun.Close()
 		e.tun = nil
@@ -448,11 +457,21 @@ func (e *Engine) attachLocked(session tunnel.Session) error {
 		e.recordFailureLocked(diag.Failure{Component: "engine", Event: "adapter_attach_failed", Stage: "adapter_attach", Class: class, Reason: reason})
 		return err
 	}
-	if e.cap != nil {
-		info := e.cap.Info()
-		e.captureInfo = &info
-	}
+	e.refreshCaptureInfoLocked()
 	return nil
+}
+
+// refreshCaptureInfoLocked reads the adapter state after an attach. The capture
+// session only knows the egress it started with; a rebind may have moved on.
+func (e *Engine) refreshCaptureInfoLocked() {
+	if e.cap == nil {
+		return
+	}
+	info := e.cap.Info()
+	if e.captureInfo != nil && e.captureInfo.Egress != nil {
+		info.Egress = e.captureInfo.Egress
+	}
+	e.captureInfo = &info
 }
 
 func defaultPrepareTunnel(ctx context.Context, cfg tunnel.Config, scope string) (tunnel.ProviderID, *tunnel.WARPProfile, []tunnel.EndpointTrial, error) {

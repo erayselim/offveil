@@ -296,7 +296,7 @@ func startedNetworkFixture(t *testing.T, dnsStart DNSStartFunc) *Engine {
 	t.Setenv("OFFVEIL_NETWORK_BG", "0")
 	t.Setenv("OFFVEIL_DESYNC_CACHE", t.TempDir())
 	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
-	e := New(cleanup.NewRegistry())
+	e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	e.closeOrphan, e.takeSnapshot, e.flushDNS = nil, nil, nil
 	e.classify = func(context.Context, DirectProbe, DirectProbe, []string, []ruleset.CanaryGroup) Classification {
 		return Classification{DPI: DPIPresent}
@@ -547,7 +547,7 @@ func TestDesyncStartupFailureEntersTLSRecordFragmentFallback(t *testing.T) {
 	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
 
 	now := time.Now()
-	e := New(cleanup.NewRegistry())
+	e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	e.nowFn = func() time.Time { return now }
 	e.closeOrphan, e.takeSnapshot, e.flushDNS = nil, nil, nil
 	e.classify = func(context.Context, DirectProbe, DirectProbe, []string, []ruleset.CanaryGroup) Classification {

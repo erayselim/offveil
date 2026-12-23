@@ -24,7 +24,7 @@ func offlineHealTestEngine(t *testing.T, netFn NetInfoFunc, snapFn func() (*capt
 	t.Setenv("OFFVEIL_DESYNC_CACHE", t.TempDir())
 	t.Setenv("OFFVEIL_NETWORK_BG", "0")
 	t.Setenv("OFFVEIL_POLICY_CACHE", t.TempDir())
-	eng := New(cleanup.NewRegistry()).
+	eng := New(cleanup.NewRegistry()).WithVPNCheck(nil).
 		WithCaptureStart(startCapture).
 		WithDNSStart(func(cfg offdns.Config) (offdns.Session, error) {
 			return offdns.NewFakeSession(offdns.Info{ListenAddr: cfg.ListenAddr}), nil

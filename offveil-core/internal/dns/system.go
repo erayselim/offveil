@@ -7,7 +7,7 @@ import (
 )
 
 // Darwin system DNS uses networksetup on hardware services (Wi-Fi, Ethernet,
-// Thunderbolt). It does not write /etc/resolver/ — that directory is a
+// Thunderbolt). It does not write /etc/resolver/: that directory is a
 // per-TLD overlay (macOS 26 mDNS/custom-TLD trap). Catch-all "." is a
 // Windows NRPT namespace, not an /etc/resolver file.
 
@@ -15,7 +15,7 @@ const (
 	networksetupBin = "/usr/sbin/networksetup"
 	killallBin      = "/usr/bin/killall"
 	emptyDNSToken   = "empty"
-	stubDNSIP       = "127.0.0.1"
+	stubDNSIP       = defaultStubIP
 )
 
 // resolverOverlayDir is the path we must never create or write.

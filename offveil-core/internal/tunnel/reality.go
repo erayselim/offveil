@@ -59,7 +59,7 @@ func LoadRealityCredentials(explicit *RealityCredentials, dataDir string) (*Real
 		return &c, nil
 	}
 	if dataDir != "" {
-		path := dataDir + string(os.PathSeparator) + "reality.json"
+		path := dataDir + string(os.PathSeparator) + realityFile
 		b, err := os.ReadFile(path)
 		if err == nil {
 			var c RealityCredentials

@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/erayselim/offveil/offveil-core/internal/ruleset"
@@ -35,6 +36,20 @@ func TestPassThroughFirstKeepsGlobalsAndAddsEmptyGroup(t *testing.T) {
 	}
 	if only := PassThroughFirst(Strategy{ID: "g", Args: []string{"--no-domain"}}); only.ID != "g" {
 		t.Fatalf("strategy without groups must stay as is: %+v", only)
+	}
+}
+
+func TestTryFirstForHostsScopesStrategyToBlockedTLS(t *testing.T) {
+	s := PassThroughFirst(Strategy{ID: "x", Args: []string{"--no-domain", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"}})
+	limit := []string{"--proto", "tls", "--hosts", ":a.test b.test"}
+	want := slices.Concat([]string{"--no-domain", "--auto-mode", "1", "--cache-ttl", "300"},
+		limit, []string{"--split", "1", "--auto", "torst"}, limit, []string{"--tlsrec", "1+s", "--auto", "torst,ssl_err"}, limit,
+		[]string{"--auto", "none", "--auto", "torst,ssl_err", "--split", "1", "--auto", "torst", "--tlsrec", "1+s"})
+	if got := tryFirstForHosts(s, []string{"a.test", "b.test"}); !reflect.DeepEqual(got.Args, want) || got.ID != s.ID {
+		t.Fatalf("got  %v\nwant %v", got.Args, want)
+	}
+	if got := tryFirstForHosts(s, nil); !reflect.DeepEqual(got, s) {
+		t.Fatalf("no measured block must keep the chain: %+v", got)
 	}
 }
 

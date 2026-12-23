@@ -12,7 +12,7 @@ import (
 
 // RestoreLeftoverDNS undoes leak-guard DNS using the on-disk snapshot, then
 // flushes loopback-only DNS on adapters when no local resolver is listening.
-func RestoreLeftoverDNS(armed bool) (detail string, err error) {
+func RestoreLeftoverDNS(bool) (detail string, err error) {
 	snap, loadErr := LoadRestoreSnapshot()
 	if loadErr != nil {
 		return "", fmt.Errorf("load snapshot: %w", loadErr)
@@ -20,7 +20,6 @@ func RestoreLeftoverDNS(armed bool) (detail string, err error) {
 	restored := 0
 	var first error
 	if snap != nil {
-		armed = true
 		for _, nic := range []*RestoreNIC{snap.Tun, snap.Egress} {
 			if nic == nil {
 				continue
@@ -36,7 +35,7 @@ func RestoreLeftoverDNS(armed bool) (detail string, err error) {
 		_ = ClearRestoreSnapshot()
 	}
 
-	flushed, ferr := flushLoopbackDNS(armed)
+	flushed, ferr := flushLoopbackDNS()
 	if ferr != nil && first == nil {
 		first = ferr
 	}
@@ -78,10 +77,7 @@ func parseIPv4(ss []string) []netip.Addr {
 	return out
 }
 
-func flushLoopbackDNS(armed bool) (int, error) {
-	if !armed && localResolverListening() {
-		return 0, nil
-	}
+func flushLoopbackDNS() (int, error) {
 	ifaces, err := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagDefault)
 	if err != nil {
 		return 0, err
@@ -96,7 +92,7 @@ func flushLoopbackDNS(armed bool) (int, error) {
 		if err != nil {
 			continue
 		}
-		if !onlyLoopbackIPv4(dns) {
+		if !deadLoopbackDNS(dns, resolverListening) {
 			continue
 		}
 		if err := iface.LUID.FlushDNS(windows.AF_INET); err != nil {
@@ -108,6 +104,20 @@ func flushLoopbackDNS(armed bool) (int, error) {
 		flushed++
 	}
 	return flushed, first
+}
+
+// deadLoopbackDNS is true for a loopback-only setup that nothing answers. A
+// running resolver there is the user's own: offveil works next to one.
+func deadLoopbackDNS(addrs []netip.Addr, listening func(ip string) bool) bool {
+	if !onlyLoopbackIPv4(addrs) {
+		return false
+	}
+	for _, addr := range addrs {
+		if addr.Is4() && listening(addr.String()) {
+			return false
+		}
+	}
+	return true
 }
 
 func onlyLoopbackIPv4(addrs []netip.Addr) bool {

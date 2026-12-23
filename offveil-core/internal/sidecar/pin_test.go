@@ -80,6 +80,9 @@ func TestDarwinFetchScriptsPinWindowsVersions(t *testing.T) {
 		if !strings.Contains(string(script), "byedpi-restore-timeout.patch") {
 			t.Fatal("missing TCP timeout restore patch")
 		}
+		if !strings.Contains(string(script), "byedpi-response-timeout.patch") {
+			t.Fatal("missing first-response timer patch")
+		}
 	}
 	if !strings.Contains(string(buildGo), "singbox-split-apps.patch") {
 		t.Fatal("missing split reload patch")

@@ -1,18 +1,23 @@
-// Package crashlog writes panic text to the machine data dir (logs/).
-// No minidump: SYSTEM process memory would leak PII / packet scraps.
+// Package crashlog keeps the traces of fatal crashes in the machine data dir
+// (logs/). No minidump: SYSTEM process memory would leak PII / packet scraps.
 package crashlog
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"time"
+	"runtime/debug"
+	"slices"
 
 	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 )
 
-// Dir is the panic / slog fallback directory.
+const (
+	liveName = "crash.log"
+	// keepLogs bounds what a crash loop can write.
+	keepLogs = 10
+)
+
+// Dir is the crash trace directory.
 func Dir() string {
 	if d := os.Getenv("OFFVEIL_LOG_DIR"); d != "" {
 		return d
@@ -20,22 +25,37 @@ func Dir() string {
 	return filepath.Join(appdir.Root(), "logs")
 }
 
-// WritePanic stores recovered panic + stack. Best-effort; never panics.
-func WritePanic(rec any) {
-	defer func() { _ = recover() }()
+// Start makes the runtime write the trace of any later crash, in whichever
+// goroutine it happens, and files the trace the previous process left.
+func Start() error {
 	dir := Dir()
-	_ = os.MkdirAll(dir, 0755)
-	name := fmt.Sprintf("panic-%s.log", time.Now().UTC().Format("20060102T150405Z"))
-	buf := make([]byte, 16<<10)
-	n := runtime.Stack(buf, false)
-	body := fmt.Sprintf("time=%s\npanic=%v\n\n%s\n", time.Now().UTC().Format(time.RFC3339), rec, buf[:n])
-	_ = os.WriteFile(filepath.Join(dir, name), []byte(body), 0600)
+	if err := appdir.EnsureDir(dir); err != nil {
+		return err
+	}
+	live := filepath.Join(dir, liveName)
+	if err := appdir.RejectReparsePoint(live); err != nil {
+		return err
+	}
+	if info, err := os.Stat(live); err == nil && info.Size() > 0 {
+		name := "panic-" + info.ModTime().UTC().Format("20060102T150405Z") + ".log"
+		if err := os.Rename(live, filepath.Join(dir, name)); err != nil {
+			return err
+		}
+		prune(dir)
+	}
+	f, err := os.OpenFile(live, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close() // The runtime keeps its own duplicate.
+	return debug.SetCrashOutput(f, debug.CrashOptions{})
 }
 
-// Guard recovers a goroutine panic, logs it, then re-panics so SCM can restart.
-func Guard() {
-	if rec := recover(); rec != nil {
-		WritePanic(rec)
-		panic(rec)
+func prune(dir string) {
+	logs, _ := filepath.Glob(filepath.Join(dir, "panic-*.log"))
+	slices.Sort(logs) // The timestamp in the name sorts oldest first.
+	for len(logs) > keepLogs {
+		_ = os.Remove(logs[0])
+		logs = logs[1:]
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/appdir"
 )
 
 // Consumer WARP WireGuard ingress and its documented fallback ports:
@@ -231,6 +233,6 @@ func rememberEndpoint(dataDir, scope, endpoint string, noise bool) {
 	}
 	saved[scope] = savedWARPEndpoint{Endpoint: endpoint, Noise: noise}
 	if raw, err := json.Marshal(saved); err == nil {
-		_ = os.WriteFile(path, raw, 0o600)
+		_ = appdir.WriteFileAtomic(path, raw, 0o600)
 	}
 }

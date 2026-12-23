@@ -19,6 +19,7 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 		e.mu.Unlock()
 		return
 	}
+	e.followVPNLocked()
 	e.statusLocked()
 	component, _, pid, exit := e.failedComponentLocked()
 	e.observeRecoveryHealthLocked(now, component)
@@ -82,6 +83,9 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 	if e.dnsConfig != nil {
 		dnsCfg = *e.dnsConfig
 		dnsCfg.Context = sessionCtx
+	}
+	if component == "tunnel" {
+		e.stopSplitTrackerLocked() // it confirms rules with the dead gateway
 	}
 	e.publishOperationLocked("recovery_" + component)
 	e.mu.Unlock()
@@ -157,7 +161,16 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 		}
 		return
 	}
-	e.strategySwitching = false
+	e.endSwitchLocked()
+	if component == "tunnel" && e.tun != oldTun {
+		// Another gateway took over; two of them must never stay open.
+		e.publishOperationLocked("")
+		e.mu.Unlock()
+		if nextTun != nil {
+			_ = nextTun.Close()
+		}
+		return
+	}
 	restored := false
 	if err == nil {
 		switch component {
@@ -184,12 +197,13 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 		}
 	}
 	if restored {
-		if component == "tunnel" && e.cap != nil {
-			info := e.cap.Info()
-			e.captureInfo = &info
+		if component == "tunnel" {
+			e.refreshCaptureInfoLocked()
+			e.syncSplitTrackerForTunnelLocked(tunCfg)
 		}
 		if component == "dns" {
 			e.reapplyDNSPolicyLocked()
+			e.followResolverLocked(nextDNS.Info().ListenAddr)
 		}
 		e.recoveryStateLocked(component).healthySince = now
 		e.failureKey = ""
@@ -215,6 +229,27 @@ func (e *Engine) recoverComponent(generation uint64, now time.Time) {
 	}
 	e.publishOperationLocked("")
 	e.mu.Unlock()
+}
+
+// followResolverLocked points the gateway at the resolver's address. A restart
+// can end up on another one when a program took the old address meanwhile.
+func (e *Engine) followResolverLocked(addr string) {
+	if e.dnsConfig != nil {
+		next := *e.dnsConfig
+		next.ListenAddr = addr
+		e.dnsConfig = &next
+	}
+	if e.tunnelConfig == nil || e.tunnelConfig.DNSAddress == "" || e.tunnelConfig.DNSAddress == addr {
+		return
+	}
+	// Stored first: neither a failed rebuild nor a later recovery may return
+	// to the address that now belongs to someone else.
+	next := *e.tunnelConfig
+	next.DNSAddress = addr
+	e.tunnelConfig = &next
+	if e.layer == layerSelective && e.tun != nil && e.tun.Info().Up {
+		e.rebuildGatewayLocked(next)
+	}
 }
 
 // activateDesyncFallbackLocked switches the selective gateway to sing-box's
@@ -277,7 +312,7 @@ func (e *Engine) retryDesyncFromFallbackLocked(generation uint64, now time.Time)
 	e.mu.Lock()
 	if !e.currentSessionLocked(generation) || !e.desyncFallback || e.tun != oldTun {
 		if e.currentSessionLocked(generation) {
-			e.strategySwitching = false
+			e.endSwitchLocked()
 			e.publishOperationLocked("")
 		}
 		e.mu.Unlock()
@@ -287,7 +322,7 @@ func (e *Engine) retryDesyncFromFallbackLocked(generation uint64, now time.Time)
 		return
 	}
 	if err != nil || nextDes == nil || !nextDes.Info().Up {
-		e.strategySwitching = false
+		e.endSwitchLocked()
 		e.publishOperationLocked("")
 		e.mu.Unlock()
 		if nextDes != nil {

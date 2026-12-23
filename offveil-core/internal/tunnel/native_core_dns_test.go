@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -24,7 +25,11 @@ func TestNativeHijackedDNSUsesCoreStub(t *testing.T) {
 	if bin == "" {
 		t.Skip("set OFFVEIL_SINGBOX_TEST to the pinned sing-box binary")
 	}
-	stubListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	stubAddress := "127.0.0.1:0"
+	if runtime.GOOS == "windows" {
+		stubAddress = "127.0.0.2:0" // where the stub moves when port 53 is taken
+	}
+	stubListener, err := net.Listen("tcp4", stubAddress)
 	if err != nil {
 		t.Fatal(err)
 	}

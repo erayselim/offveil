@@ -56,3 +56,16 @@ func TestPickEgressRejectsOwnedAdapterWithoutTunnelType(t *testing.T) {
 		t.Fatalf("missing physical network was masked: %+v", got)
 	}
 }
+
+// Windows lists the gateways of an adapter in no fixed order.
+func TestEgressGatewayDoesNotDependOnOrder(t *testing.T) {
+	for _, gateways := range [][]string{{"192.0.2.1", "fe80::1"}, {"fe80::1", "192.0.2.1"}} {
+		eg := capture.PickEgress([]capture.AdapterInfo{{Name: "Ethernet", OperStatus: "up", Gateways: gateways}})
+		if eg == nil || eg.Gateway != "192.0.2.1" {
+			t.Fatalf("gateways %v: %+v", gateways, eg)
+		}
+	}
+	if eg := capture.PickEgress([]capture.AdapterInfo{{Name: "Ethernet", OperStatus: "up", Gateways: []string{"fe80::1"}}}); eg == nil || eg.Gateway != "fe80::1" {
+		t.Fatalf("IPv6-only gateway lost: %+v", eg)
+	}
+}

@@ -38,6 +38,23 @@ func TestRelayASNChangeDoesNotRebindPhysicalNetwork(t *testing.T) {
 	}
 }
 
+// The line came back with the same address. A pause for encrypted DNS that
+// began while the change was settling belongs to the outage, not to the line.
+func TestUnchangedNetworkClosesEncryptedDNSCircuit(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	e := activeBackgroundEngine(t)
+	fake := offdns.NewFakeSession(offdns.Info{})
+	e.dns = fake
+	e.lookupNet = func(context.Context) netinfo.Info {
+		fake.OpenCircuit()
+		return netinfo.Info{ASN: "9121", Fingerprint: "network-a"}
+	}
+	e.SelfHeal("network_change")
+	if got := fake.Client().Mode(); got != "doh" {
+		t.Fatalf("encrypted DNS still paused after the line returned: %q", got)
+	}
+}
+
 func TestHealPublishesReconnectingDuringBlockedRestart(t *testing.T) {
 	e := startedNetworkFixture(t, func(offdns.Config) (offdns.Session, error) {
 		return offdns.NewFakeSession(offdns.Info{}), nil

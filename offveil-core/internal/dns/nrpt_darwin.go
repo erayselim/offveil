@@ -41,6 +41,8 @@ func NRPTPresent() bool {
 	return leftoverStubPresent(liveSystemDNS())
 }
 
+func nrptPolicyPresent() bool { return false }
+
 // RemoveNRPT restores networksetup DNS from the snapshot or empty.
 func RemoveNRPT() error {
 	_, err := restoreSystemDNSWith(liveSystemDNS(), true, false)

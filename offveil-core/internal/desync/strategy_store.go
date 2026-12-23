@@ -157,6 +157,12 @@ func (s *StrategyStore) Put(asn string, strat Strategy, host string) error {
 	if s.data.Entries == nil {
 		s.data.Entries = make(map[string]PersistedStrategy)
 	}
+	// Lines that are never visited again would stay in the file forever.
+	for key, entry := range s.data.Entries {
+		if time.Since(entry.UpdatedAt) > StrategyStoreTTL {
+			delete(s.data.Entries, key)
+		}
+	}
 	s.data.Entries[asn] = PersistedStrategy{
 		ASN:        asn,
 		StrategyID: strat.ID,

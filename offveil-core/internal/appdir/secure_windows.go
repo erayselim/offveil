@@ -91,6 +91,12 @@ func EnsureDir(dir string) error {
 	return nil
 }
 
+// EnsurePrivateDir is EnsureDir for secrets. The DACL applied under Root()
+// already keeps standard users out.
+func EnsurePrivateDir(dir string) error {
+	return EnsureDir(dir)
+}
+
 // EnsureRoot ensures Root() exists and, when elevated, is protected against
 // unprivileged local writes and reparse-point attacks.
 func EnsureRoot() error {

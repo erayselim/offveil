@@ -18,7 +18,7 @@ import (
 func TestUserLifecycleRequestCancelsPendingHeal(t *testing.T) {
 	for _, action := range []string{"stop", "repair"} {
 		t.Run(action, func(t *testing.T) {
-			e := New(cleanup.NewRegistry())
+			e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 			e.state, e.layer = StateActive, layerSelective
 			e.protection = true
 			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -63,7 +63,7 @@ func TestUserLifecycleRequestCancelsPendingHeal(t *testing.T) {
 }
 
 func TestStopDuringHealRestartGapCancelsRestart(t *testing.T) {
-	e := New(cleanup.NewRegistry())
+	e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	e.state, e.layer = StateActive, layerSelective
 	e.protection = true
 	e.lookupNet = func(context.Context) netinfo.Info { return netinfo.Info{ASN: "9121", Fingerprint: "test-network"} }
@@ -119,6 +119,29 @@ func TestSoftRebindReturnsFalseWhenDesyncRestartFails(t *testing.T) {
 	e.mu.Unlock()
 	if ok || !desNil || count != 0 {
 		t.Fatalf("expected softRebindLocked=false with nil des and healCount=0, got ok=%v desNil=%v count=%d", ok, desNil, count)
+	}
+}
+
+func TestSoftRebindForgetsBlockedHostsOfOldLine(t *testing.T) {
+	t.Setenv("OFFVEIL_DIAG_DIR", t.TempDir())
+	e := activeBackgroundEngine(t)
+	e.dns = offdns.NewFakeSession(offdns.Info{})
+	e.des = desync.NewFakeSession(desync.Info{Up: true})
+	e.desyncConfig = &desync.Config{ConnIP: "192.0.2.10", BlockedHosts: []string{"blocked.example.test"}}
+	e.captureInfo = &capture.Info{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.10"}}
+	e.takeSnapshot = func() (*capture.Snapshot, error) {
+		return &capture.Snapshot{Egress: &capture.EgressInfo{Name: "en0", IPv4: "192.0.2.20"}}, nil
+	}
+	var started desync.Config
+	e.startDesync = func(cfg desync.Config) (desync.Session, error) {
+		started = cfg
+		return desync.NewFakeSession(desync.Info{Up: true}), nil
+	}
+	e.mu.Lock()
+	ok := e.softRebindLocked("network_change", "network-b")
+	e.mu.Unlock()
+	if !ok || started.ConnIP != "192.0.2.20" || len(started.BlockedHosts) != 0 {
+		t.Fatalf("old line's measurement was kept: ok=%v cfg=%+v", ok, started)
 	}
 }
 

@@ -32,7 +32,7 @@ func PrivateRelayFromScutil(out string) bool {
 // RelayDiagNote is the PII-safe diagnostics line for a known probe result.
 func RelayDiagNote(on bool) string {
 	if on {
-		return "icloud_private_relay: possible — Apple relay resolver hints detected. Verify Private Relay and Limit IP Address Tracking in System Settings. Core does not disable them."
+		return "icloud_private_relay: possible. Apple relay resolver hints detected. Verify Private Relay and Limit IP Address Tracking in System Settings. Core does not disable them."
 	}
-	return "icloud_private_relay: unknown — no Apple relay resolver hints detected; verify Private Relay and Limit IP Address Tracking in System Settings."
+	return "icloud_private_relay: unknown. No Apple relay resolver hints detected; verify Private Relay and Limit IP Address Tracking in System Settings."
 }

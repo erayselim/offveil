@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/netbind"
 )
 
 const (
@@ -127,7 +129,7 @@ func physicalSocketControl(egress string) func(network, address string, raw sysc
 		}
 		var bindErr error
 		if err := raw.Control(func(fd uintptr) {
-			bindErr = bindBootstrapSocket(fd, network, iface.Index)
+			bindErr = netbind.Socket(fd, network, iface.Index)
 		}); err != nil {
 			return err
 		}

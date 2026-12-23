@@ -18,6 +18,10 @@ type Stub struct {
 	client  *DoHClient
 	poison  *PoisonSet
 	onQuery QueryObserver
+	// steering answers the session's own check queries.
+	steering atomic.Pointer[steeringProbe]
+	// lan answers names of the attached networks. Set before Serve.
+	lan *localNames
 
 	mu          sync.Mutex
 	closed      bool
@@ -73,6 +77,46 @@ func (s *Stub) Listen(addr string) (udp net.PacketConn, tcp net.Listener, err er
 	s.mu.Unlock()
 	return udp, tcp, nil
 }
+
+// listenLoopback binds addr or, when another program holds its port, the same
+// port on another loopback address. It returns the address it got.
+func (s *Stub) listenLoopback(addr string) (string, net.PacketConn, net.Listener, error) {
+	udp, tcp, first := s.Listen(addr)
+	if first == nil {
+		return addr, udp, tcp, nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", nil, nil, first
+	}
+	for _, other := range append([]string{defaultStubIP}, loopbackAlternatives...) {
+		if other == host || len(loopbackAlternatives) == 0 {
+			continue
+		}
+		next := net.JoinHostPort(other, port)
+		if udp, tcp, err := s.Listen(next); err == nil {
+			slog.Warn("dns: port is taken, using another loopback address", "wanted", addr, "listen", next)
+			return next, udp, tcp, nil
+		}
+	}
+	return "", nil, nil, &PortBusyError{Port: port, Program: portOwner(host, port), Err: first}
+}
+
+// PortBusyError means no loopback address had the DNS port free.
+type PortBusyError struct {
+	Port    string
+	Program string // file name of the holder; empty when unknown
+	Err     error
+}
+
+func (e *PortBusyError) Error() string {
+	if e.Program == "" {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("port %s is in use by %s", e.Port, e.Program)
+}
+
+func (e *PortBusyError) Unwrap() error { return e.Err }
 
 // Serve starts UDP+TCP handlers. Blocks until the first server exits.
 func (s *Stub) Serve(addr string, udp net.PacketConn, tcp net.Listener) error {
@@ -304,6 +348,9 @@ func stripAAAA(records []mdns.RR) []mdns.RR {
 }
 
 func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
+	if len(r.Question) > 0 && s.steering.Load().answer(w, r) {
+		return
+	}
 	s.queries.Add(1)
 	if len(r.Question) == 0 {
 		m := new(mdns.Msg)
@@ -313,6 +360,27 @@ func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
 	}
 
 	q := r.Question[0]
+	msg := new(mdns.Msg)
+	msg.SetQuestion(q.Name, q.Qtype)
+	msg.RecursionDesired = true
+	if opt := r.IsEdns0(); opt != nil {
+		msg.SetEdns0(opt.UDPSize(), opt.Do())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	var lan *mdns.Msg
+	if servers, onlyLocal := s.lan.route(q.Name, s.client.networkGeneration()); onlyLocal || len(servers) > 0 {
+		lan = exchangeLAN(ctx, msg, servers)
+		if onlyLocal || lan != nil && trustedForSuffix(lan, q.Qtype) {
+			if lan != nil {
+				lan.Question = r.Question
+			}
+			s.reply(w, r, lan, viaLAN)
+			return
+		}
+	}
+
 	if s.onQuery != nil {
 		host := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 		if host != "" {
@@ -326,41 +394,23 @@ func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
 		_ = w.WriteMsg(m)
 		return
 	}
-	msg := new(mdns.Msg)
-	msg.SetQuestion(q.Name, q.Qtype)
-	msg.RecursionDesired = true
-	if opt := r.IsEdns0(); opt != nil {
-		msg.SetEdns0(opt.UDPSize(), opt.Do())
-	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
+	// The answer is a private *mdns.Msg copy, so we can adjust header fields and
+	// strip records in place without cloning again.
+	out, ep, plain, err := s.client.exchangeWithFallback(ctx, msg)
 	via := "doh"
-	resp, ep, err := s.client.Exchange(ctx, msg)
-	if err != nil || resp == nil {
-		s.fallbacks.Add(1)
-		slog.Debug("dns stub: DoH failed, plain UDP fallback", "q", q.Name, "err", err)
-		resp, ep, err = s.client.exchangePlain(ctx, msg)
+	if plain {
 		via = "plain"
-		if err != nil || resp == nil {
-			m := new(mdns.Msg)
-			m.SetRcode(r, mdns.RcodeServerFailure)
-			_ = w.WriteMsg(m)
-			return
-		}
-		slog.Debug("dns stub: plain fallback ok", "q", q.Name, "via", ep)
+		s.fallbacks.Add(1)
 	}
-
-	// Exchange and exchangePlain always return a private *mdns.Msg copy, so we
-	// can adjust header fields and strip records in place without cloning again.
-	out := resp
-	out.Id = r.Id
-	out.Response = true
-	out.RecursionAvailable = true
-
-	clean, poisonID, poisoned := filterPoisonAnswers(s.poison, out.Answer)
-	out.Answer = clean
+	if err != nil {
+		slog.Debug("dns stub: no answer", "q", q.Name, "err", err)
+		s.reply(w, r, nil, via)
+		return
+	}
+	if !plain && out.Rcode == mdns.RcodeNameError && lan != nil && len(lan.Answer) > 0 {
+		out = lan // a company host with a public address that only its own DNS lists
+	}
 	if s.ipv4Only.Load() {
 		stripIPv6Hints(out.Answer)
 		stripIPv6Hints(out.Extra)
@@ -370,12 +420,34 @@ func (s *Stub) handle(w mdns.ResponseWriter, r *mdns.Msg) {
 		stripH3ALPN(out.Answer)
 		stripH3ALPN(out.Extra)
 	}
+	s.reply(w, r, out, via+":"+ep)
+}
+
+const viaLAN = "lan"
+
+// reply sends out, or a failure when there is no answer. Known censorship
+// addresses never leave the stub.
+func (s *Stub) reply(w mdns.ResponseWriter, r, out *mdns.Msg, via string) {
+	if out == nil {
+		m := new(mdns.Msg)
+		m.SetRcode(r, mdns.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+		return
+	}
+	out.Id = r.Id
+	out.Response = true
+	out.RecursionAvailable = true
+	q := r.Question[0]
+	clean, poisonID, poisoned := filterPoisonAnswers(s.poison, out.Answer)
+	out.Answer = clean
 	if poisoned {
-		s.lastPoisonID.Store(poisonID)
-		s.lastPoisonHost.Store(mdns.Fqdn(q.Name))
 		out.Rcode = mdns.RcodeServerFailure
 		out.Answer = nil
-		slog.Warn("dns stub: poison answer blocked", "q", q.Name, "id", poisonID, "via", via+":"+ep)
+	}
+	if poisoned && via != viaLAN { // names of the user's network are not recorded
+		s.lastPoisonID.Store(poisonID)
+		s.lastPoisonHost.Store(mdns.Fqdn(q.Name))
+		slog.Warn("dns stub: poison answer blocked", "q", q.Name, "id", poisonID, "via", via)
 	}
 	_ = w.WriteMsg(out)
 }

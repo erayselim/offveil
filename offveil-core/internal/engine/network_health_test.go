@@ -29,16 +29,23 @@ var testDoc = ruleset.Document{
 
 type gatewayFixture struct {
 	*tunnel.FakeSession
+	mu      sync.Mutex
 	results map[string]tunnel.FailClass // key: host or host|path
 }
 
-func (g *gatewayFixture) set(key string, class tunnel.FailClass) { g.results[key] = class }
+func (g *gatewayFixture) set(key string, class tunnel.FailClass) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.results[key] = class
+}
 
 func newGatewayFixture(tunnelReady bool) *gatewayFixture {
 	g := &gatewayFixture{results: map[string]tunnel.FailClass{}}
 	g.FakeSession = tunnel.NewFakeSession(tunnel.Info{Up: true, Healthy: true, Mode: "selective", ProviderID: tunnel.ProviderDesync, TunnelAvailable: tunnelReady}).
 		WithHostGroups(map[string]string{"chat.test": "chat", "news.test": "news"}).
 		WithProbe(func(host, path string) tunnel.FailClass {
+			g.mu.Lock()
+			defer g.mu.Unlock()
 			if class, ok := g.results[host+"|"+path]; ok {
 				return class
 			}

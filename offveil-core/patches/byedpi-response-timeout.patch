@@ -1,0 +1,248 @@
+diff --git a/conev.c b/conev.c
+index f9218cb..2c1df78 100644
+--- a/conev.c
++++ b/conev.c
+@@ -232,27 +232,27 @@ int mod_etype(struct poolhd *pool, struct eval *val, int type)
+ }
+ #endif
+ 
+-static long time_ms(void)
++static int64_t time_ms(void)
+ {
+     #ifndef _WIN32
+     struct timespec t;
+     clock_gettime(CLOCK_MONOTONIC, &t);
+     return t.tv_sec * 1e3 + (t.tv_nsec / 1e6);
+     #else
+-    FILETIME st;
+-    GetSystemTimeAsFileTime(&st);
+-    return (((((uint64_t)st.dwHighDateTime) << 32) | st.dwLowDateTime) / 1e4);
++    // long is 32 bits here, wall clock milliseconds do not fit
++    return GetTickCount64();
+     #endif
+ }
+ 
+ 
+-void set_timer(struct poolhd *pool, struct eval *val, long ms)
++void set_timer(struct poolhd *pool, struct eval *val, long ms, short type)
+ {
+     if (val->tv_ms) {
+         return;
+     }
+     struct eval *next = 0, *prev = pool->tv_end;
+     val->tv_ms = time_ms() + ms;
++    val->tv_type = type;
+     
+     while (prev && prev->tv_ms >= val->tv_ms) {
+         next = prev;
+diff --git a/conev.h b/conev.h
+index 4469eef..ffc67ee 100644
+--- a/conev.h
++++ b/conev.h
+@@ -54,6 +54,9 @@ typedef int (*evcb_t)(struct poolhd *, struct eval *, int);
+ #define FLAG_CONN 4
+ #define FLAG_HTTP 8
+ 
++#define TV_DELAY 1
++#define TV_TIMEOUT 2
++
+ struct buffer {
+     size_t size;
+     unsigned int offset;
+@@ -68,7 +71,9 @@ struct eval {
+     unsigned long long mod_iter;
+     evcb_t cb;
+     
+-    long tv_ms;
++    short tv_type;
++    bool timed_out;
++    int64_t tv_ms;
+     struct eval *tv_next, *tv_prev;
+     
+     struct eval *pair;
+@@ -131,7 +136,7 @@ struct eval *next_event(struct poolhd *pool, int *offs, int *type, int ms);
+ 
+ int mod_etype(struct poolhd *pool, struct eval *val, int type);
+ 
+-void set_timer(struct poolhd *pool, struct eval *val, long ms);
++void set_timer(struct poolhd *pool, struct eval *val, long ms, short type);
+ 
+ void remove_timer(struct poolhd *pool, struct eval *val);
+ 
+diff --git a/desync.c b/desync.c
+index c9f4a9b..71c5654 100644
+--- a/desync.c
++++ b/desync.c
+@@ -644,7 +644,7 @@ ssize_t desync(struct poolhd *pool,
+         val->pair->part_sent = curr_part;
+ 
+         if (s == ERR_WAIT) {
+-            set_timer(pool, val, params.await_int);
++            set_timer(pool, val, params.await_int, TV_DELAY);
+             *wait = true;
+             return lp - offset;
+         }
+@@ -663,7 +663,7 @@ ssize_t desync(struct poolhd *pool,
+                 || (params.wait_send 
+                     && curr_part > part_skip)) {
+             LOG(LOG_S, "sock_has_notsent\n");
+-            set_timer(pool, val, params.await_int);
++            set_timer(pool, val, params.await_int, TV_DELAY);
+             *wait = true;
+             return pos - offset;
+         }
+diff --git a/extend.c b/extend.c
+index f3a91ac..728d969 100644
+--- a/extend.c
++++ b/extend.c
+@@ -23,6 +23,13 @@
+ #include "desync.h"
+ #include "packets.h"
+ 
++// params.timeout is in the unit of the socket option it feeds
++#ifdef __linux__
++    #define TIMEOUT_MS 1L
++#else
++    #define TIMEOUT_MS 1000L
++#endif
++
+ 
+ static int set_timeout(int fd, unsigned int s)
+ {
+@@ -303,11 +310,21 @@ static void swop_groups(struct desync_params *dpc, struct desync_params *dpn)
+ }
+ 
+ 
++// The server may have acted on a request before the reset reached us
++static bool is_replayable(const struct buffer *req)
++{
++    return !is_http(req->data, req->lock)
++        || !strncmp(req->data, "GET ", 4)
++        || !strncmp(req->data, "HEAD ", 5)
++        || !strncmp(req->data, "OPTIONS ", 8);
++}
++
++
+ static int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_alive)
+ {
+     struct eval *lav = val->pair;
+     
+-    bool can_reconn = (lav->sq_buff
++    bool can_reconn = (lav->sq_buff && is_replayable(lav->sq_buff)
+         && (params.auto_level & AUTO_RECONN) && client_alive
+     );
+     if (!can_reconn && !(params.auto_level & AUTO_POST)) {
+@@ -381,10 +398,51 @@ static int on_torst(struct poolhd *pool, struct eval *val)
+ }
+ 
+ 
++// The next group on_trigger would pick, without touching any state
++static bool has_next_group(const struct eval *client, int type)
++{
++    uint64_t tried = client->dp_mask | client->dp->bit;
++    uint64_t uncheked = tried;
++    
++    for (struct desync_params *dp = params.dp; dp; dp = dp->next) {
++        if (!uncheked && !dp->detect) {
++            return false;
++        }
++        if (!(dp->bit & tried)
++                && (!dp->detect || (dp->detect & type))) {
++            return true;
++        }
++        uncheked &= ~dp->bit;
++    }
++    return false;
++}
++
++
++// No answer to the ClientHello. Replay it with the next group; the last
++// group keeps waiting, since the server may just be slow.
++int on_timeout(struct poolhd *pool, struct eval *val)
++{
++    if (!val->pair) {
++        return -1;
++    }
++    if (!val->pair->sq_buff || !has_next_group(val->pair, DETECT_TORST)) {
++        val->timed_out = true;
++        return 0;
++    }
++    return on_torst(pool, val);
++}
++
++
+ static int on_fin(struct poolhd *pool, struct eval *val)
+ {
+     bool is_client = val->flag != FLAG_CONN;
+     if (is_client) {
++        // Every group stayed silent, start over next time
++        if (val->pair && val->pair->timed_out && !val->pair->recv_count) {
++            struct cache_key key = { 0 };
++            int len = serialize_addr(&val->pair->addr, &key);
++            mem_delete(params.mempool, (char *)&key, len);
++        }
+         return -1;
+     }
+     if (!val || !val->pair) {
+@@ -545,6 +603,9 @@ ssize_t tcp_send_hook(struct poolhd *pool,
+     int skip = remote->flag != FLAG_CONN; 
+     size_t off = buff->offset;
+     
++    if (remote->tv_ms && remote->tv_type == TV_TIMEOUT) {
++        remove_timer(pool, remote);
++    }
+     if (!skip) {
+         struct eval *client = remote->pair;
+     
+@@ -581,6 +642,13 @@ ssize_t tcp_send_hook(struct poolhd *pool,
+         }
+     }
+     remote->pair->round_sent += sn;
++    
++    // TLS only: a slow HTTP answer is normal, a slow ServerHello is not
++    if (params.timeout && remote->flag == FLAG_CONN 
++            && remote->pair->mark && !remote->recv_count 
++            && !*wait && sn > 0 && sn >= *n - (ssize_t )off) {
++        set_timer(pool, remote, params.timeout * TIMEOUT_MS, TV_TIMEOUT);
++    }
+     return sn;
+ }
+ 
+@@ -610,6 +678,9 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
+         return -1;
+     }
+     val->recv_count += n;
++    if (val->tv_ms && val->tv_type == TV_TIMEOUT) {
++        remove_timer(pool, val);
++    }
+     if (val->round_sent == 0) {
+         val->round_count++;
+         val->pair->round_sent = 0;
+diff --git a/extend.h b/extend.h
+index 62f0844..d225ddb 100644
+--- a/extend.h
++++ b/extend.h
+@@ -17,6 +17,8 @@ ssize_t tcp_send_hook(struct poolhd *pool,
+ ssize_t tcp_recv_hook(struct poolhd *pool, 
+         struct eval *val, struct buffer *buff);
+         
++int on_timeout(struct poolhd *pool, struct eval *val);
++
+ ssize_t udp_hook(struct eval *val, 
+         char *buffer, ssize_t n, const union sockaddr_u *dst);
+     
+diff --git a/proxy.c b/proxy.c
+index 26a0d66..6f64c73 100644
+--- a/proxy.c
++++ b/proxy.c
+@@ -648,6 +648,10 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
+     ssize_t n = 0;
+     struct eval *pair = val->pair;
+     
++    if (etype == POLLTIMEOUT && val->tv_type == TV_TIMEOUT) {
++        LOG(LOG_S, "response timeout (fd=%d)\n", val->fd);
++        return on_timeout(pool, val);
++    }
+     if (etype & POLLOUT || etype == POLLTIMEOUT) {
+         LOG(LOG_S, "pollout (fd=%d)\n", val->fd);
+         val = pair;

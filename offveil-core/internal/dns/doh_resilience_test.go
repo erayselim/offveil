@@ -293,10 +293,14 @@ func TestCircuitNonBlockingRecoveryAndExponentialBackoff(t *testing.T) {
 	c.skipBase = 10 * time.Second
 	c.skipMax = 40 * time.Second
 
-	for i := 0; i < dohFailThreshold; i++ {
-		if _, _, err := c.Exchange(context.Background(), dnsQuestion("down.test", uint16(i+1))); err == nil {
-			t.Fatalf("iter %d: expected failure", i)
+	c.plainExchange = func(_ context.Context, q *mdns.Msg) (*mdns.Msg, string, error) {
+		return dnsAnswer(q, "203.0.113.89", 60), "plain-test", nil
+	}
+	for range dohFailThreshold {
+		if _, err := c.LookupAWithFallback(context.Background(), "down.test"); err != nil {
+			t.Fatal(err)
 		}
+		advance(dohFailWindow)
 	}
 	if c.Mode() != "plain_skip" || c.Transport() != TransportPlain || c.LastErrorClass() != "timeout" {
 		t.Fatalf("mode=%q transport=%q class=%q", c.Mode(), c.Transport(), c.LastErrorClass())

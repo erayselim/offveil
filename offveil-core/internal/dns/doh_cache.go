@@ -179,6 +179,13 @@ func (c *DoHClient) releaseFlight(key string, f *dohFlight) {
 	}
 }
 
+// networkGeneration changes whenever the engine reports a network change.
+func (c *DoHClient) networkGeneration() uint64 {
+	c.queriesMu.Lock()
+	defer c.queriesMu.Unlock()
+	return c.generation
+}
+
 // ResetCache also detaches old in-flight requests and cancels any background
 // recovery probe so old results cannot contaminate the new network's state.
 func (c *DoHClient) ResetCache() {
@@ -196,10 +203,7 @@ func (c *DoHClient) ResetCache() {
 	if len(c.endpoints) > 0 {
 		c.preferred = c.endpoints[0]
 	}
-	c.failStreak = 0
-	c.skipBackoff = 0
-	c.skipUntil = time.Time{}
-	c.mode = "doh"
+	c.closeCircuitLocked()
 	c.transport = TransportDoHPrimary
 	c.lastErrorClass = ""
 	c.mu.Unlock()
@@ -216,9 +220,9 @@ func (c *DoHClient) Close() {
 	}
 	c.queriesMu.Unlock()
 	c.ResetCache()
-	c.client.CloseIdleConnections()
 	c.mu.Lock()
-	pinned := make([]*http.Client, 0, len(c.pinnedClients))
+	pinned := make([]*http.Client, 0, len(c.pinnedClients)+1)
+	pinned = append(pinned, c.client)
 	for _, cli := range c.pinnedClients {
 		pinned = append(pinned, cli)
 	}

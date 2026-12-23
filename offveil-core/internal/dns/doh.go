@@ -21,16 +21,24 @@ import (
 )
 
 const (
-	dohExchangeBudget    = 2500 * time.Millisecond
+	dohExchangeBudget = 2100 * time.Millisecond
+	// Second encrypted try, raced with the plain query. Both budgets together
+	// are the longest a lookup waits before it may use a plain answer.
+	dohConfirmBudget     = 400 * time.Millisecond
 	dohDialTimeout       = 1500 * time.Millisecond
 	dohPrimaryHedgeDelay = 150 * time.Millisecond
 	dohAltHedgeDelay     = 650 * time.Millisecond
 	dohDoTHedgeDelay     = 1200 * time.Millisecond
-	dohFailThreshold     = 3
-	dohSkipCooldown      = 60 * time.Second
+	dohFailThreshold     = 2                // separate failures, not parallel ones
+	dohFailWindow        = 2 * time.Second  // shortest streak that opens the circuit
+	dohFailStale         = 30 * time.Second // older failures start a new streak
+	dohSkipCooldown      = 5 * time.Second
 	dohSkipMaxCooldown   = 5 * time.Minute
+	dohSkipMaxShift      = 6
 	dohRetryPrimaryAfter = 5 * time.Minute
 )
+
+var errCircuitOpen = errors.New("DoH skipped (circuit open)")
 
 // DoHClient resolves via encrypted DNS (tiered DoH + DoT) without using the
 // system resolver, falling back to plaintext UDP only as a last resort.
@@ -49,7 +57,9 @@ type DoHClient struct {
 
 	mu             sync.Mutex
 	poisoned       int
-	failStreak     int
+	failStreak     int       // failures that did not overlap
+	failSince      time.Time // start of the streak's first attempt
+	failLast       time.Time // end of its latest failure
 	skipBackoff    int
 	skipUntil      time.Time
 	mode           string // doh | plain_skip | recovering
@@ -193,10 +203,7 @@ func (c *DoHClient) noteSuccess(gen uint64, ep encryptedEndpoint) {
 	if gen != c.probeGen {
 		return
 	}
-	c.failStreak = 0
-	c.skipBackoff = 0
-	c.skipUntil = time.Time{}
-	c.mode = "doh"
+	c.closeCircuitLocked()
 	if ep.Transport != "" {
 		c.transport = ep.Transport
 	} else {
@@ -222,35 +229,127 @@ func (c *DoHClient) nextSkipDurationLocked() time.Duration {
 	if maxDur <= 0 {
 		maxDur = dohSkipMaxCooldown
 	}
-	shift := c.skipBackoff
-	if shift > 4 {
-		shift = 4
-	}
-	d := base << shift
+	d := base << c.skipBackoff
 	if d > maxDur || d <= 0 {
 		return maxDur
 	}
 	return d
 }
 
-func (c *DoHClient) noteFailure(gen uint64, err error) {
-	cls := classifyDNSError(err)
+func (c *DoHClient) closeCircuitLocked() {
+	c.failStreak, c.failSince, c.failLast = 0, time.Time{}, time.Time{}
+	c.skipBackoff, c.skipUntil = 0, time.Time{}
+	c.mode = "doh"
+}
+
+// noteFailure records an encrypted attempt that began at started. Lookups that
+// fail side by side are one event: they all met the same moment of the line.
+func (c *DoHClient) noteFailure(gen uint64, started time.Time, err error) {
+	now := c.now()
+	c.mu.Lock()
+	if gen != c.probeGen || c.failStreak > 0 && started.Before(c.failLast) {
+		c.mu.Unlock()
+		return
+	}
+	if c.failStreak == 0 || started.Sub(c.failLast) > dohFailStale {
+		c.failStreak, c.failSince = 0, started
+	}
+	c.failStreak++
+	c.failLast = now
+	c.lastErrorClass = classifyDNSError(err)
+	old := c.renewConnectionsLocked()
+	c.mu.Unlock()
+	for _, cli := range old {
+		cli.CloseIdleConnections()
+	}
+}
+
+// renewConnectionsLocked makes the next attempt dial again. A connection kept
+// from before an outage can stay silent although the line works.
+func (c *DoHClient) renewConnectionsLocked() (old []*http.Client) {
+	renew := func(cli *http.Client) *http.Client {
+		tr, ok := cli.Transport.(*http.Transport)
+		if !ok {
+			return cli
+		}
+		old = append(old, cli)
+		return &http.Client{Timeout: cli.Timeout, Transport: tr.Clone()}
+	}
+	c.client = renew(c.client)
+	for id, cli := range c.pinnedClients {
+		c.pinnedClients[id] = renew(cli)
+	}
+	return old
+}
+
+// notePlainWorks runs when the line answered a plain query while encrypted DNS
+// kept failing. Only that separates a block from a missing network.
+func (c *DoHClient) notePlainWorks(gen uint64) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if gen != c.probeGen {
+	if gen != c.probeGen || !c.skipUntil.IsZero() ||
+		c.failStreak < dohFailThreshold || now.Sub(c.failSince) < dohFailWindow {
 		return
 	}
-	c.lastErrorClass = cls
-	c.failStreak++
-	if c.failStreak >= dohFailThreshold {
-		cooldown := c.nextSkipDurationLocked()
-		c.skipUntil = now.Add(cooldown)
-		c.mode = "plain_skip"
-		c.transport = TransportPlain
-		slog.Warn("dns: encrypted circuit open, plain UDP for cooldown",
-			"streak", c.failStreak, "cooldown", cooldown.String(), "class", cls)
+	cooldown := c.nextSkipDurationLocked()
+	c.skipUntil = now.Add(cooldown)
+	c.mode = "plain_skip"
+	c.transport = TransportPlain
+	slog.Warn("dns: encrypted circuit open, plain UDP for cooldown",
+		"streak", c.failStreak, "cooldown", cooldown.String(), "class", c.lastErrorClass)
+}
+
+type fallbackResult struct {
+	resp *mdns.Msg
+	ep   string
+	err  error
+}
+
+// exchangeWithFallback answers from encrypted DNS and uses plain UDP only when
+// a second encrypted try, sent together with the plain query, fails as well.
+// A line that has just come back answers both, and the encrypted answer wins.
+func (c *DoHClient) exchangeWithFallback(ctx context.Context, msg *mdns.Msg) (resp *mdns.Msg, ep string, plain bool, err error) {
+	c.mu.Lock()
+	gen := c.probeGen
+	c.mu.Unlock()
+	resp, ep, err = c.Exchange(ctx, msg)
+	if err == nil || ctx.Err() != nil {
+		return resp, ep, false, err
 	}
+	if errors.Is(err, errCircuitOpen) {
+		resp, ep, err = c.exchangePlain(ctx, msg)
+		return resp, ep, true, err
+	}
+
+	run := func(ctx context.Context, exchange func(context.Context, *mdns.Msg) (*mdns.Msg, string, error)) <-chan fallbackResult {
+		ch := make(chan fallbackResult, 1)
+		go func() {
+			resp, ep, err := exchange(ctx, msg)
+			ch <- fallbackResult{resp, ep, err}
+		}()
+		return ch
+	}
+	started := c.now()
+	confirmCtx, cancelConfirm := context.WithTimeout(ctx, dohConfirmBudget)
+	defer cancelConfirm()
+	plainCtx, cancelPlain := context.WithCancel(ctx)
+	defer cancelPlain()
+	confirmCh, plainCh := run(confirmCtx, c.Exchange), run(plainCtx, c.exchangePlain)
+
+	confirm := <-confirmCh
+	if confirm.err == nil {
+		return confirm.resp, confirm.ep, false, nil
+	}
+	if !errors.Is(confirm.err, errCircuitOpen) && ctx.Err() == nil {
+		c.noteFailure(gen, started, confirm.err)
+	}
+	answer := <-plainCh
+	if answer.err != nil {
+		return nil, "", true, fmt.Errorf("DoH failed (%v); plain DNS: %w", confirm.err, answer.err)
+	}
+	c.notePlainWorks(gen)
+	return answer.resp, answer.ep, true, nil
 }
 
 func (c *DoHClient) shouldSkip() bool {
@@ -304,10 +403,7 @@ func (c *DoHClient) finishRecoveryProbe(gen uint64, ep encryptedEndpoint, err er
 	c.probing = false
 	c.probeCancel = nil
 	if err == nil {
-		c.failStreak = 0
-		c.skipBackoff = 0
-		c.skipUntil = time.Time{}
-		c.mode = "doh"
+		c.closeCircuitLocked()
 		c.lastErrorClass = ""
 		if ep.Transport != "" {
 			c.transport = ep.Transport
@@ -326,7 +422,7 @@ func (c *DoHClient) finishRecoveryProbe(gen uint64, ep encryptedEndpoint, err er
 		return
 	}
 	c.lastErrorClass = classifyDNSError(err)
-	if c.skipBackoff < 4 {
+	if c.skipBackoff < dohSkipMaxShift {
 		c.skipBackoff++
 	}
 	cooldown := c.nextSkipDurationLocked()
@@ -355,7 +451,7 @@ func (c *DoHClient) allTiers() (primary, alt, dot []encryptedEndpoint) {
 // primary DoH, alternative DoH, and DoT tiers before returning an error.
 func (c *DoHClient) exchange(ctx context.Context, packed []byte) (*mdns.Msg, string, error) {
 	if c.shouldSkip() {
-		return nil, "", fmt.Errorf("DoH skipped (circuit open)")
+		return nil, "", errCircuitOpen
 	}
 	resp, ep, err := c.exchangeEncrypted(ctx, packed, false)
 	if err != nil {
@@ -374,6 +470,7 @@ func (c *DoHClient) exchangeEncrypted(ctx context.Context, packed []byte, probe 
 	ctx, cancel := context.WithTimeout(ctx, dohExchangeBudget)
 	defer cancel()
 
+	started := c.now()
 	c.mu.Lock()
 	gen := c.probeGen
 	prevPreferred := ""
@@ -510,7 +607,7 @@ func (c *DoHClient) exchangeEncrypted(ctx context.Context, packed []byte, probe 
 				lastErr = ctx.Err()
 			}
 			if !probe && ctx.Err() != context.Canceled {
-				c.noteFailure(gen, lastErr)
+				c.noteFailure(gen, started, lastErr)
 			}
 			return nil, encryptedEndpoint{}, fmt.Errorf("encrypted DNS timeout: %w", lastErr)
 		case r := <-ch:
@@ -541,17 +638,17 @@ func (c *DoHClient) exchangeEncrypted(ctx context.Context, packed []byte, probe 
 		lastErr = fmt.Errorf("all encrypted DNS endpoints failed")
 	}
 	if !probe && ctx.Err() != context.Canceled {
-		c.noteFailure(gen, lastErr)
+		c.noteFailure(gen, started, lastErr)
 	}
 	return nil, encryptedEndpoint{}, lastErr
 }
 
 func (c *DoHClient) httpClientFor(ep encryptedEndpoint) *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if ep.DialIP == "" {
 		return c.client
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.pinnedClients == nil {
 		c.pinnedClients = make(map[string]*http.Client)
 	}
@@ -704,18 +801,29 @@ func classifyDNSError(err error) string {
 
 // LookupA resolves A records via encrypted DNS. Poison answers are rejected.
 func (c *DoHClient) LookupA(ctx context.Context, host string) ([]netip.Addr, error) {
-	msg := new(mdns.Msg)
-	msg.SetQuestion(mdns.Fqdn(host), mdns.TypeA)
-	msg.RecursionDesired = true
-
-	resp, ep, err := c.Exchange(ctx, msg)
+	resp, ep, err := c.Exchange(ctx, questionA(host))
 	if err != nil {
 		return nil, err
 	}
-	if resp.Rcode != mdns.RcodeSuccess && resp.Rcode != mdns.RcodeNameError {
-		return nil, fmt.Errorf("DoH %s rcode=%d", ep, resp.Rcode)
+	addrs, err := c.addressesA(host, "doh:"+ep, resp)
+	if err != nil {
+		return nil, err
 	}
+	slog.Debug("doh: lookup ok", "host", host, "via", ep, "addrs", len(addrs))
+	return addrs, nil
+}
 
+func questionA(host string) *mdns.Msg {
+	msg := new(mdns.Msg)
+	msg.SetQuestion(mdns.Fqdn(host), mdns.TypeA)
+	msg.RecursionDesired = true
+	return msg
+}
+
+func (c *DoHClient) addressesA(host, via string, resp *mdns.Msg) ([]netip.Addr, error) {
+	if resp.Rcode != mdns.RcodeSuccess && resp.Rcode != mdns.RcodeNameError {
+		return nil, fmt.Errorf("DNS %s rcode=%d", via, resp.Rcode)
+	}
 	var addrs []netip.Addr
 	for _, rr := range resp.Answer {
 		a, ok := rr.(*mdns.A)
@@ -726,76 +834,43 @@ func (c *DoHClient) LookupA(ctx context.Context, host string) ([]netip.Addr, err
 		if ip4 == nil {
 			continue
 		}
-		addr := netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]})
+		addr := netip.AddrFrom4([4]byte(ip4))
 		if id, hit := c.poison.Match(addr); hit {
 			c.mu.Lock()
 			c.poisoned++
 			c.mu.Unlock()
-			return nil, &PoisonError{
-				Host:  host,
-				Addr:  addr,
-				ID:    id,
-				Via:   "doh:" + ep,
-				Class: "dns_poison",
-			}
+			return nil, &PoisonError{Host: host, Addr: addr, ID: id, Via: via, Class: "dns_poison"}
 		}
 		addrs = append(addrs, addr)
 	}
-	slog.Debug("doh: lookup ok", "host", host, "via", ep, "addrs", len(addrs))
 	return addrs, nil
 }
 
 // LookupAWithFallback tries encrypted DNS first; on failure uses plain UDP to
 // public resolvers (not the system resolver - that loops into our stub).
 func (c *DoHClient) LookupAWithFallback(ctx context.Context, host string) ([]netip.Addr, error) {
-	addrs, err := c.LookupA(ctx, host)
-	if err == nil {
-		return addrs, nil
-	}
-	var poison *PoisonError
-	if errors.As(err, &poison) || ctx.Err() != nil {
+	msg := questionA(host)
+	resp, ep, plain, err := c.exchangeWithFallback(ctx, msg)
+	if err != nil {
 		return nil, err
 	}
-	slog.Warn("doh: lookup failed, trying plain UDP DNS", "host", host, "err", err)
-
-	msg := new(mdns.Msg)
-	msg.SetQuestion(mdns.Fqdn(host), mdns.TypeA)
-	msg.RecursionDesired = true
-	resp, ep, plainErr := c.exchangePlain(ctx, msg)
-	if plainErr != nil {
-		return nil, fmt.Errorf("DoH failed (%v); plain DNS: %w", err, plainErr)
-	}
-	if resp.Rcode != mdns.RcodeSuccess && resp.Rcode != mdns.RcodeNameError {
-		return nil, fmt.Errorf("plain DNS %s rcode=%d", ep, resp.Rcode)
-	}
-
-	var out []netip.Addr
-	for _, rr := range resp.Answer {
-		a, ok := rr.(*mdns.A)
-		if !ok {
-			continue
+	if !plain {
+		addrs, err := c.addressesA(host, "doh:"+ep, resp)
+		var poison *PoisonError
+		if err == nil || errors.As(err, &poison) {
+			return addrs, err
 		}
-		ip4 := a.A.To4()
-		if ip4 == nil {
-			continue
+		// The encrypted resolver answered with an error code of its own.
+		if resp, ep, err = c.exchangePlain(ctx, msg); err != nil {
+			return nil, err
 		}
-		addr := netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]})
-		if id, hit := c.poison.Match(addr); hit {
-			c.mu.Lock()
-			c.poisoned++
-			c.mu.Unlock()
-			return nil, &PoisonError{
-				Host:  host,
-				Addr:  addr,
-				ID:    id,
-				Via:   "plain:" + ep,
-				Class: "dns_poison",
-			}
-		}
-		out = append(out, addr)
 	}
-	slog.Info("dns: using plain UDP (encrypted DNS unavailable)", "host", host, "via", ep, "addrs", len(out))
-	return out, nil
+	addrs, err := c.addressesA(host, "plain:"+ep, resp)
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("dns: using plain UDP (encrypted DNS unavailable)", "host", host, "via", ep, "addrs", len(addrs))
+	return addrs, nil
 }
 
 // SupportsHTTP3 checks whether host advertises HTTP/3 (h3) in its DNS HTTPS

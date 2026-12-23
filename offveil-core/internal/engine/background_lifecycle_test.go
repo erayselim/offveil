@@ -21,7 +21,7 @@ import (
 
 func activeBackgroundEngine(t *testing.T) *Engine {
 	t.Helper()
-	e := New(cleanup.NewRegistry())
+	e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	e.beginSessionLocked()
 	e.state, e.protection = StateActive, true
 	rs := ruleset.MustLoadEmbedded()
@@ -120,7 +120,7 @@ func TestReprobeDetectedNetworkChangeStillRebuilds(t *testing.T) {
 }
 
 func TestRepairSerializesStartAndKeepsStatusReadable(t *testing.T) {
-	e := New(cleanup.NewRegistry())
+	e := New(cleanup.NewRegistry()).WithVPNCheck(nil)
 	entered, release := make(chan struct{}), make(chan struct{})
 	repaired, started, startDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	e.runRepair = func() repair.Result {

@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"time"
+
+	"github.com/erayselim/offveil/offveil-core/internal/tunnel"
 )
 
 // All helpers in this file require e.mu (except cancelActiveSession).
@@ -28,7 +30,8 @@ func (e *Engine) cancelActiveSession() {
 
 func (e *Engine) cancelSessionLocked() {
 	e.sessionGeneration++
-	e.strategySwitching = false
+	e.endSwitchLocked()
+	e.groupWork, e.recheckAt = false, time.Time{}
 	e.extraProbeHosts = nil
 	e.desyncScan = nil
 	e.networkCheck = nil
@@ -42,6 +45,63 @@ func (e *Engine) cancelSessionLocked() {
 		e.sessionCancel = nil
 	}
 	e.sessionCtx = nil
+}
+
+// endSwitchLocked ends the current owner's work on the gateway or its helpers
+// and wakes everyone in awaitSwitchLocked.
+func (e *Engine) endSwitchLocked() {
+	e.strategySwitching = false
+	if e.switchDone != nil {
+		close(e.switchDone)
+		e.switchDone = nil
+	}
+}
+
+// endGroupWorkLocked ends the group repair that a session started. A repair
+// that outlived its session must not end the work of the next one.
+func (e *Engine) endGroupWorkLocked(generation uint64) {
+	if generation != e.sessionGeneration {
+		return
+	}
+	e.groupWork = false
+	e.publishOperationLocked("")
+}
+
+// searchingPathLocked reports a group repair on an otherwise working session.
+func (e *Engine) searchingPathLocked() bool {
+	if !e.groupWork || !e.protection || e.layer != layerSelective {
+		return false
+	}
+	if e.networkCheck != nil {
+		switch e.networkCheck.Reason {
+		case ReasonRecovering, ReasonComponent, ReasonDNSUnavailable, ReasonOffline:
+			return false
+		}
+	}
+	return true
+}
+
+// awaitSwitchLocked waits until nobody else is replacing the gateway or its
+// helpers. It releases e.mu while waiting, so callers must read engine state
+// again afterwards. Stop ends the wait.
+func (e *Engine) awaitSwitchLocked() {
+	for e.strategySwitching {
+		if e.switchDone == nil {
+			e.switchDone = make(chan struct{})
+		}
+		done := e.switchDone
+		e.mu.Unlock()
+		<-done
+		e.mu.Lock()
+	}
+}
+
+// ownsGatewayLocked waits for any running switch, then reports whether session
+// is still the live gateway. Results measured on a gateway that crashed or was
+// replaced say nothing about the current one.
+func (e *Engine) ownsGatewayLocked(generation uint64, session tunnel.Session) bool {
+	e.awaitSwitchLocked()
+	return e.currentSessionLocked(generation) && e.tun == session && session != nil && session.Info().Up
 }
 
 func (e *Engine) sessionContextLocked() context.Context {
