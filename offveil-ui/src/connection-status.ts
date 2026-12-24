@@ -6,7 +6,12 @@ export type NetworkGroup = {
   healthy: boolean;
   checked: boolean;
   unreachable?: boolean;
+  /** Set only while the group is blocked and in use. */
+  impact?: GroupImpact;
 };
+
+/** `down`: the service does not open. `partial`: only its updater fails. */
+export type GroupImpact = "down" | "partial";
 
 export type NetworkStatus = {
   mode: string;
@@ -68,6 +73,13 @@ export function connectionState(status: ConnectionStatus | null): ConnectionStat
   if (status?.protection && status.transition === "path_search") return "searching";
   if (isLimitedStatus(status)) return "limited";
   return status?.protection ? "protected" : "off";
+}
+
+/** Names of the services in use that are blocked in the given way. */
+export function affectedGroups(status: ConnectionStatus | null, impact: GroupImpact): string[] {
+  return (status?.network?.groups ?? [])
+    .filter((group) => group.impact === impact)
+    .map((group) => group.label || group.id);
 }
 
 // Core names the program that keeps it from starting on the DNS port.

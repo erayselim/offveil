@@ -163,8 +163,10 @@ change cannot invert a running rule while staging its replacement.
 Groups come from the signed ruleset (`ruleset/active.json`, schema 3).
 `persistent` groups are filtered on most lines and decide whether the TCP layer
 is needed. `crisis` groups are filtered on specific days and are checked every
-fifth round. The ruleset can be updated without an app release, including new
-ByeDPI candidates; their flags are checked against an allowlist.
+fifth round, and so is any
+[group not in use](contracts.md#routing-and-verification). The ruleset can be
+updated without an app release, including new ByeDPI candidates; their flags are
+checked against an allowlist.
 
 ## Health and states
 
@@ -182,14 +184,14 @@ there. If no single strategy works for all healthy desync groups, the current
 strategy is kept and only the failing group moves to the tunnel; if tunnel
 validation fails, the gateway attempts to restore the local route and monitors
 it during a two-minute retry cooldown. Provider preparation failures retain the
-ten-minute backoff.
+ten-minute backoff, or one hour for a group not in use.
 
 | State | When |
 | --- | --- |
-| Açık / Protected | All layers up, persistent groups open |
-| Sınırlı / Limited | TCP layer could not start (DNS stays on), helper fell back to `tls_record_fragment`, encrypted DNS fell back temporarily to unencrypted UDP, or a persistent group opens on no path |
+| Açık / Protected | All layers up; no persistent group in use is blocked. The panel mentions an updater that fails |
+| Sınırlı / Limited | TCP layer could not start (DNS stays on), helper fell back to `tls_record_fragment`, encrypted DNS fell back temporarily to unencrypted UDP, or a persistent group in use opens on no path |
 | Sınırlı, VPN açık / Limited, a VPN is on | A full-tunnel VPN is connected; at most the DNS layer runs; no alert |
-| Yeni yol deneniyor / Trying another path | A strategy scan or tunnel preparation runs for a group that does not open; protection stays on |
+| Yeni yol deneniyor / Trying another path | A strategy scan or tunnel preparation runs for a group in use that does not open; protection stays on |
 | Bağlantı yok / No connection | Controls fail on the physical interface |
 | Yeniden bağlanıyor / Reconnecting | A component restarts or a heal is running |
 | Bozuldu / Broken | DNS stub stopped, or recovery gave up |

@@ -19,6 +19,10 @@ Canary `kind`:
 - `crisis`: filtered on specific days. Checked less often; a failure turns on
   the TCP layer and, if needed, the tunnel for that group only.
 
+The first probe host stands for the service itself. Other hosts that are also in
+`tls12_hosts` count as its updater: if only they fail, the status stays protected
+and the panel mentions the updates.
+
 Every probe host must sit under one of its group's suffixes. Strategy arguments
 are checked against the engine's flag allowlist before use; file paths, PID
 files and listen options are refused.

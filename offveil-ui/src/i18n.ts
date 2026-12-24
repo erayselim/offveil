@@ -5,6 +5,8 @@ export type Messages = {
   protectedHint: string;
   limited: string;
   limitedHint: string;
+  groupsDownHint: string;
+  groupsPartialHint: string;
   dnsPlainFallbackHint: string;
   dnsNotSteeredHint: string;
   dnsPolicyHint: string;
@@ -134,6 +136,8 @@ const tr: Messages = {
   protectedHint: "Bağlantınız korunuyor.",
   limited: "Sınırlı koruma",
   limitedHint: "DNS koruması açık. Bazı servislere bağlantı deneniyor.",
+  groupsDownHint: "{names} şu an açılmıyor. Diğer siteler için koruma sürüyor.",
+  groupsPartialHint: "Bağlantınız korunuyor, ancak {names} güncellemesi takılabilir.",
   dnsPlainFallbackHint: "Şifreli DNS’e ulaşılamıyor; geçici olarak şifresiz DNS kullanılıyor.",
   dnsNotSteeredHint: "Sistem DNS’i offveil’i kullanmıyor. Bazı siteler açılmayabilir.",
   dnsPolicyHint: "Grup ilkesi DNS ayarını geçersiz kılıyor. Bazı siteler açılmayabilir.",
@@ -263,6 +267,8 @@ const en: Messages = {
   protectedHint: "Your connection is protected.",
   limited: "Limited protection",
   limitedHint: "DNS protection is on. Still trying to reach some blocked services.",
+  groupsDownHint: "{names} can’t be reached right now. Other sites are still protected.",
+  groupsPartialHint: "Your connection is protected, but {names} updates may get stuck.",
   dnsPlainFallbackHint: "Encrypted DNS is unreachable; using unencrypted DNS temporarily.",
   dnsNotSteeredHint: "System DNS isn’t using offveil. Some sites may not open.",
   dnsPolicyHint: "Group Policy overrides the DNS setting. Some sites may not open.",

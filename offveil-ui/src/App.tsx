@@ -59,6 +59,7 @@ import {
 } from "./app-icon";
 import { Lockup } from "./brand";
 import {
+  affectedGroups,
   connectionState,
   isBrokenStatus as isBroken,
   isLimitedStatus,
@@ -190,8 +191,15 @@ type BusyKind = "connect" | "disconnect" | "refresh" | "reset" | null;
 
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
 
-function limitedHint(reason: string | undefined, m: ReturnType<typeof t>): string {
-  switch (reason) {
+function withNames(text: string, names: string[], locale: Locale): string {
+  return text.replace("{names}", new Intl.ListFormat(locale).format(names));
+}
+
+function limitedHint(status: Status | null, locale: Locale, m: ReturnType<typeof t>): string {
+  const down = affectedGroups(status, "down");
+  switch (status?.network?.reason) {
+    case "group_unreachable":
+      return down.length ? withNames(m.groupsDownHint, down, locale) : m.limitedHint;
     case "dns_plain_fallback":
       return m.dnsPlainFallbackHint;
     case "dns_not_steered":
@@ -255,13 +263,15 @@ function copyFor(
   if (connection === "limited") {
     return {
       title: m.limited,
-      hint: limitedHint(status?.network?.reason, m),
+      hint: limitedHint(status, locale, m),
     };
   }
   if (connection === "protected") {
+    const partial = affectedGroups(status, "partial");
+    const hint = partial.length ? withNames(m.groupsPartialHint, partial, locale) : m.protectedHint;
     return {
       title: m.protected,
-      hint: isPlainDnsFallback(status) ? m.dnsPlainFallbackHint : m.protectedHint,
+      hint: isPlainDnsFallback(status) ? m.dnsPlainFallbackHint : hint,
     };
   }
   const holder = dnsPortHolder(status?.last_error);

@@ -47,8 +47,10 @@ type Document struct {
 }
 
 // CanaryGroup is a set of destinations that are filtered together. ProbeHosts
-// are measured; TLS12Hosts are additionally verified with TLS 1.2; DomainSuffix
-// decides which traffic follows the group's path.
+// are measured, the main one first; TLS12Hosts are additionally verified with
+// TLS 1.2. Those other than the main host belong to the updater of a desktop
+// program: the service itself works without them. DomainSuffix decides which
+// traffic follows the group's path.
 type CanaryGroup struct {
 	ID           string   `json:"id"`
 	Label        string   `json:"label"`

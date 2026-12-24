@@ -47,8 +47,8 @@ func learned(e *Engine) string {
 	return got.ID
 }
 
-// The fingerprint hashes local addresses, so a new DHCP lease or a rotated
-// temporary IPv6 address changes it on the same line.
+// The fingerprint hashes the local IPv4 address, so a new DHCP lease changes it
+// on the same line.
 func TestLearnedStrategySurvivesAddressChange(t *testing.T) {
 	win := desync.NativeScanCandidates()[1]
 	for _, asn := range []string{"64500", "unknown"} {

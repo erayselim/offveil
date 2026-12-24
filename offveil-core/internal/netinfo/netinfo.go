@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"sort"
 	"strings"
 	"time"
 
@@ -102,40 +101,35 @@ func lookupWith(ctx context.Context, opts Options, sources []ipSource, plainServ
 	return info
 }
 
-// LocalFingerprint hashes the machine's default egress local IPs (dnscrypt-style).
+// LocalFingerprint hashes the machine's default egress local address.
 // Wi-Fi ↔ Ethernet / DHCP renew that changes source IP invalidates policy cache.
+//
+// Protected traffic is IPv4, so the IPv4 address names the network. IPv6 counts
+// only without one, and then by its prefix: a router that keeps withdrawing its
+// IPv6 route and rotating temporary addresses are not network changes.
 func LocalFingerprint() string {
-	return fingerprintIPs(discoverLocalIPs())
+	return fingerprintIP(localIdentity(net.DialTimeout))
 }
 
-func fingerprintIPs(ips []net.IP) string {
-	if len(ips) == 0 {
+// clatPrefix is what every IPv6-only network with 464XLAT hands out as IPv4
+// (RFC 7335), so it does not tell such networks apart.
+var clatPrefix = netip.MustParsePrefix("192.0.0.0/29")
+
+func fingerprintIP(ip net.IP) string {
+	if ip == nil {
 		return "offline"
 	}
-	parts := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		parts = append(parts, ip.String())
-	}
-	sort.Strings(parts)
-	h := sha256.New()
-	for _, p := range parts {
-		_, _ = io.WriteString(h, p)
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	sum := sha256.Sum256([]byte(ip.String()))
+	return hex.EncodeToString(sum[:8])
 }
 
-func discoverLocalIPs() []net.IP {
-	return discoverLocalIPsWith(net.DialTimeout)
-}
-
-func discoverLocalIPsWith(dial func(string, string, time.Duration) (net.Conn, error)) []net.IP {
+// localIdentity returns the address that names the network, nil when offline.
+func localIdentity(dial func(string, string, time.Duration) (net.Conn, error)) net.IP {
 	// Both targets are excluded from offveil's split-default TUN routes.
 	// UDP connect sends no packet. A captured IPv6 target would identify our
 	// own synthetic interface, even on a LAN with no physical IPv6 route.
 	probes := []string{"1.1.1.1:53", "[2606:4700:4700::1111]:53"}
-	seen := map[string]struct{}{}
-	var out []net.IP
+	var shared net.IP
 	for _, addr := range probes {
 		c, err := dial("udp", addr, time.Second)
 		if err != nil {
@@ -146,14 +140,16 @@ func discoverLocalIPsWith(dial func(string, string, time.Duration) (net.Conn, er
 		if !ok || la.IP == nil || la.IP.IsUnspecified() {
 			continue
 		}
-		key := la.IP.String()
-		if _, dup := seen[key]; dup {
-			continue
+		ip4 := la.IP.To4()
+		if ip4 == nil {
+			return la.IP.Mask(net.CIDRMask(64, 128))
 		}
-		seen[key] = struct{}{}
-		out = append(out, append(net.IP(nil), la.IP...))
+		if !clatPrefix.Contains(netip.AddrFrom4([4]byte(ip4))) {
+			return ip4
+		}
+		shared = ip4
 	}
-	return out
+	return shared
 }
 
 func publicIP(ctx context.Context, opts Options, sources []ipSource) (string, error) {

@@ -65,6 +65,7 @@ func networkTestEngine(t *testing.T) (*Engine, *gatewayFixture) {
 	e.rulesetSnap = &snap
 	e.extraProbeHosts = append([]string(nil), testControls...)
 	e.initGroupsLocked(testDoc)
+	useChat(e) // most tests are about a service in use
 	gateway := newGatewayFixture(false)
 	e.tun = gateway
 	e.layer = layerSelective

@@ -164,7 +164,8 @@ type Engine struct {
 	lastClassify     time.Time
 	reclassify       bool
 	groups           []*groupState
-	groupWork        bool // a strategy scan or a tunnel attempt for one group is running
+	groupWork        bool   // a strategy scan or a tunnel attempt for one group is running
+	groupWorkID      string // that group
 	monitorRound     int
 	recheckAt        time.Time     // failing groups are looked at again then; zero when none
 	checkSeq         uint64        // newest monitor round; older ones discard their results

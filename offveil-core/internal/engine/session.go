@@ -31,7 +31,7 @@ func (e *Engine) cancelActiveSession() {
 func (e *Engine) cancelSessionLocked() {
 	e.sessionGeneration++
 	e.endSwitchLocked()
-	e.groupWork, e.recheckAt = false, time.Time{}
+	e.groupWork, e.groupWorkID, e.recheckAt = false, "", time.Time{}
 	e.extraProbeHosts = nil
 	e.desyncScan = nil
 	e.networkCheck = nil
@@ -63,13 +63,17 @@ func (e *Engine) endGroupWorkLocked(generation uint64) {
 	if generation != e.sessionGeneration {
 		return
 	}
-	e.groupWork = false
+	e.groupWork, e.groupWorkID = false, ""
 	e.publishOperationLocked("")
 }
 
 // searchingPathLocked reports a group repair on an otherwise working session.
+// Preparing a path for a group nobody uses is not worth showing.
 func (e *Engine) searchingPathLocked() bool {
 	if !e.groupWork || !e.protection || e.layer != layerSelective {
+		return false
+	}
+	if g := e.groupLocked(e.groupWorkID); g != nil && !g.inUse(e.nowLocked()) {
 		return false
 	}
 	if e.networkCheck != nil {
