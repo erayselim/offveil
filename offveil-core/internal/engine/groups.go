@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math/bits"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,6 +33,7 @@ type groupState struct {
 	FailedMode      string
 	TLS12Class      string
 	HRRClass        string
+	Partial         bool // only the service's updater fails
 	OK              bool
 	Checked         bool
 	Failures        int
@@ -41,10 +43,13 @@ type groupState struct {
 	CheckedAt       string
 	LastScan        time.Time
 	LastEscalation  time.Time
+	FirstLookup     time.Time // first and last DNS lookup of the group by any
+	LastLookup      time.Time // program, without a break of groupUseWindow
 }
 
 // GroupHealth is the exported group view. IDs and labels come from the
-// signed ruleset; no user destination is ever listed.
+// signed ruleset; no user destination is ever listed. Impact does tell that a
+// blocked group is in use.
 type GroupHealth struct {
 	ID             string `json:"id"`
 	Label          string `json:"label,omitempty"`
@@ -54,8 +59,10 @@ type GroupHealth struct {
 	Healthy        bool   `json:"healthy"`
 	Checked        bool   `json:"checked"`
 	Unreachable    bool   `json:"unreachable,omitempty"`
+	Impact         string `json:"impact,omitempty"` // ImpactDown | ImpactPartial
 	Class          string `json:"class,omitempty"`
 	FailedHost     string `json:"failed_host,omitempty"`
+	FailedMode     string `json:"failed_mode,omitempty"` // tls13 | tls12 | hrr
 	TLS12Class     string `json:"tls12_class,omitempty"`
 	HRRClass       string `json:"hrr_class,omitempty"`
 	CheckedAt      string `json:"checked_at,omitempty"`
@@ -74,6 +81,7 @@ type groupProbeResult struct {
 	FailedMode string
 	TLS12Class tunnel.FailClass
 	HRRClass   tunnel.FailClass
+	Partial    bool
 }
 
 func (e *Engine) initGroupsLocked(doc ruleset.Document) {
@@ -132,6 +140,7 @@ func (e *Engine) canaryGroupsLocked() []ruleset.CanaryGroup {
 
 func (e *Engine) groupHealthLocked() []GroupHealth {
 	var out []GroupHealth
+	now := e.nowLocked()
 	for _, g := range e.groups {
 		path := g.Path
 		if e.layer != layerSelective {
@@ -146,8 +155,10 @@ func (e *Engine) groupHealthLocked() []GroupHealth {
 			RecentFailures: bits.OnesCount8(g.RecentFailures),
 			Checked:        g.Checked,
 			Unreachable:    g.Unreachable,
+			Impact:         g.impact(now),
 			Class:          g.Class,
 			FailedHost:     g.FailedHost,
+			FailedMode:     g.FailedMode,
 			TLS12Class:     g.TLS12Class,
 			HRRClass:       g.HRRClass,
 			CheckedAt:      g.CheckedAt,
@@ -215,7 +226,13 @@ func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResul
 	if len(target.hrrHosts) > 0 {
 		res.HRRClass = tunnel.FailOK
 	}
+	// See ruleset.CanaryGroup.TLS12Hosts.
+	updater := func(host string) bool {
+		return len(target.hosts) > 0 && host != target.hosts[0] && slices.Contains(target.tls12Hosts, host)
+	}
+	serviceOK := true
 	for _, c := range checks {
+		serviceOK = serviceOK && (c.sig.Class == tunnel.FailOK || updater(c.host))
 		if c.tls12 && c.sig.Class != tunnel.FailOK && res.TLS12Class == tunnel.FailOK {
 			res.TLS12Class = c.sig.Class
 		}
@@ -235,6 +252,7 @@ func probeGroup(session tunnel.Session, target groupProbeTarget) groupProbeResul
 			}
 		}
 	}
+	res.Partial = res.Class != tunnel.FailOK && serviceOK
 	return res
 }
 
@@ -363,7 +381,8 @@ func (e *Engine) escalateGroupSession(generation uint64, id string) {
 	if !owned {
 		return
 	}
-	g.Path, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = path, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
+	g.measured(res)
+	g.Path = path
 	g.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	if e.tunnelConfig != nil {
 		e.tunnelConfig.GroupPaths = e.groupPathsLocked()

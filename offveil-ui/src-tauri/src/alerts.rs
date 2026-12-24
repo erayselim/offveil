@@ -48,6 +48,25 @@ pub fn reason(status: &Status) -> &str {
         .unwrap_or_default()
 }
 
+fn groups(status: &Status) -> impl Iterator<Item = &serde_json::Value> {
+    let groups = status.network.as_ref().and_then(|n| n.get("groups"));
+    groups.and_then(|g| g.as_array()).into_iter().flatten()
+}
+
+/// Names of the services in use that do not open.
+pub fn down_services(status: &Status) -> Vec<&str> {
+    groups(status)
+        .filter(|g| g["impact"] == "down")
+        .filter_map(|g| g["label"].as_str().or(g["id"].as_str()))
+        .collect()
+}
+
+/// Whether a service is blocked that nobody uses at the moment.
+pub fn blocked_unused(status: &Status) -> bool {
+    groups(status)
+        .any(|g| g["kind"] == "persistent" && g["unreachable"] == true && g["impact"].is_null())
+}
+
 impl Health {
     /// Mirrors `connectionState` in src/connection-status.ts. `None` means the
     /// core is not running.
@@ -116,6 +135,9 @@ pub struct Observation {
     pub user_acted: bool,
     /// The automatic connection at launch used up all its attempts.
     pub connect_failed: bool,
+    /// A blocked service fell out of use, so the end of a limited spell may not
+    /// mean that anything was solved.
+    pub blocked_unused: bool,
 }
 
 #[derive(Debug, Default)]
@@ -254,7 +276,8 @@ impl Alerts {
     }
 
     fn recovered(&mut self, now: Instant, seen: Observation) -> Option<Alert> {
-        let back = match self.reported? {
+        let problem = self.reported?;
+        let back = match problem {
             Alert::Down => matches!(
                 seen.health,
                 Health::Protected | Health::Searching | Health::Limited | Health::Vpn
@@ -269,7 +292,8 @@ impl Alerts {
             return None;
         }
         (self.reported, self.back) = (None, None);
-        (!seen.quiet).then_some(Alert::Recovered)
+        let solved = problem != Alert::Limited || !seen.blocked_unused;
+        (solved && !seen.quiet).then_some(Alert::Recovered)
     }
 
     fn forget_problems(&mut self) {
@@ -306,6 +330,7 @@ mod tests {
                     quiet: false,
                     user_acted: false,
                     connect_failed: false,
+                    blocked_unused: false,
                 },
                 shown: Vec::new(),
             }
@@ -438,6 +463,36 @@ mod tests {
         line.run(Health::Limited, true, 400)
             .run(Health::Protected, true, 600)
             .expect(&[Alert::Limited, Alert::Recovered]);
+    }
+
+    #[test]
+    fn leaving_a_blocked_service_is_not_a_recovery() {
+        let mut line = Timeline::protected();
+        line.run(Health::Limited, true, 400);
+        line.seen.blocked_unused = true;
+        line.run(Health::Protected, true, 600)
+            .expect(&[Alert::Limited]);
+        // Coming back from an outage is news even then.
+        line.run(Health::Off, true, 600)
+            .run(Health::Protected, true, 600)
+            .expect(&[Alert::Limited, Alert::Down, Alert::Recovered]);
+    }
+
+    #[test]
+    fn only_services_in_use_are_named() {
+        let seen = status(serde_json::json!({"network": {"groups": [
+            {"id": "chat", "label": "Chat", "kind": "persistent", "unreachable": true, "impact": "down"},
+            {"id": "games", "kind": "persistent", "unreachable": true, "impact": "down"},
+            {"id": "talk", "label": "Talk", "kind": "persistent", "unreachable": true, "impact": "partial"},
+            {"id": "news", "label": "News", "kind": "crisis", "unreachable": true},
+        ]}}));
+        assert_eq!(down_services(&seen), ["Chat", "games"]);
+        assert!(!blocked_unused(&seen));
+        let unused = status(serde_json::json!({"network": {"groups": [
+            {"id": "chat", "label": "Chat", "kind": "persistent", "unreachable": true},
+        ]}}));
+        assert!(down_services(&unused).is_empty() && blocked_unused(&unused));
+        assert!(down_services(&status(serde_json::json!({}))).is_empty());
     }
 
     #[test]

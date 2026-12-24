@@ -159,7 +159,9 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 		slog.Info("engine: self-heal deferred (still offline after wake/change)", "reason", reason, "fp", ni.Fingerprint)
 		return
 	}
+	previousASN := "unknown"
 	if e.policy != nil {
+		previousASN = e.policy.ASN()
 		e.policy.ObserveNetwork(ni)
 	}
 	deferred := e.healDeferredOffline
@@ -168,6 +170,9 @@ func (e *Engine) selfHeal(reason string, generation, session uint64) {
 	// earlier deferred-offline wake), skip rebuilding only when network
 	// identity, egress binding, components, and a quick control probe are all healthy.
 	changed := e.physicalNetworkChangedLocked(ni.Fingerprint)
+	if changed && reason == "network_change" && !deferred && e.sameLineLocked(previousASN) {
+		e.networkFingerprint, changed = ni.Fingerprint, false
+	}
 	if reason != "power_resume" && !changed && !deferred {
 		// Lookups that failed while the line was settling say nothing about it.
 		e.resetDNSCacheLocked()

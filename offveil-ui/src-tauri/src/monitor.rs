@@ -76,6 +76,21 @@ fn message(alert: Alert, english: bool) -> (&'static str, &'static str) {
     }
 }
 
+/// Names the blocked services; `None` leaves the general text in place.
+fn limited_body(services: &[&str], english: bool) -> Option<String> {
+    let (last, rest) = services.split_last()?;
+    let and = if english { "and" } else { "ve" };
+    let names = match rest {
+        [] => last.to_string(),
+        _ => format!("{} {and} {last}", rest.join(", ")),
+    };
+    Some(if english {
+        format!("{names} can’t be reached right now.")
+    } else {
+        format!("{names} şu an açılmıyor.")
+    })
+}
+
 pub fn spawn(app: &AppHandle) {
     let (send, receive) = sync_channel(1);
     if WAKE.set(send).is_err() {
@@ -156,15 +171,21 @@ fn run(app: &AppHandle, wake: Receiver<()>) {
             Observation {
                 health,
                 wanted,
-                gave_up: status.is_some_and(|s| s.recovery_failed),
+                gave_up: status.as_ref().is_some_and(|s| s.recovery_failed),
                 online: has_route(),
                 quiet: visible || !enabled,
                 user_acted: USER_ACTED.swap(false, Ordering::SeqCst) || crate::active_ui_ops() > 0,
                 connect_failed,
+                blocked_unused: status.as_ref().is_some_and(alerts::blocked_unused),
             },
         );
         if let Some(alert) = alert {
             let (title, body) = message(alert, english());
+            let named = status
+                .as_ref()
+                .filter(|_| alert == Alert::Limited)
+                .and_then(|s| limited_body(&alerts::down_services(s), english()));
+            let body = named.as_deref().unwrap_or(body);
             if let Err(error) = crate::notify::show(&app.config().identifier, title, body) {
                 diagnostics::record_error("notification", &error);
             }
@@ -182,6 +203,22 @@ fn has_route() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_message_names_the_services() {
+        for (services, english, want) in [
+            (vec![], false, None),
+            (vec!["A"], false, Some("A şu an açılmıyor.")),
+            (vec!["A", "B"], false, Some("A ve B şu an açılmıyor.")),
+            (
+                vec!["A", "B", "C"],
+                true,
+                Some("A, B and C can’t be reached right now."),
+            ),
+        ] {
+            assert_eq!(limited_body(&services, english).as_deref(), want);
+        }
+    }
 
     #[test]
     fn every_text_exists_in_both_languages() {

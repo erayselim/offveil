@@ -193,7 +193,7 @@ func (e *Engine) refreshNetworkStatusLocked() {
 	case e.desyncFallback:
 		network.Reason = ReasonDesyncFallback
 		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
-	case e.persistentUnreachableLocked():
+	case e.groupDownLocked():
 		network.Reason = ReasonGroup
 		e.state, e.summary, e.lastError = StateActive, "Sınırlı koruma", nil
 	case e.dnsPlainFallbackLocked():
@@ -247,15 +247,6 @@ func (e *Engine) recordDNSSteeringLocked() {
 
 func (e *Engine) dnsPlainFallbackLocked() bool {
 	return e.dnsInfo != nil && e.dnsInfo.StubUp && e.dnsInfo.DoHMode == "plain_skip"
-}
-
-func (e *Engine) persistentUnreachableLocked() bool {
-	for _, g := range e.groups {
-		if g.Kind == ruleset.CanaryPersistent && g.Unreachable {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *Engine) controlHostsLocked() []string {
@@ -425,8 +416,9 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time, confirm 
 		if len(g.Hosts) == 0 || confirm && (g.Failures == 0 || now.Before(g.RetryAfter)) {
 			continue
 		}
-		if g.Kind == ruleset.CanaryPersistent || e.monitorRound%crisisEvery == 1 || g.Failures > 0 {
-			if g.Unreachable && g.RetryAfter.IsZero() && now.Sub(g.LastEscalation) < groupRetryInterval {
+		watched := g.Kind == ruleset.CanaryPersistent && g.inUse(now)
+		if watched || e.monitorRound%crisisEvery == 1 || g.Failures > 0 {
+			if g.resting(now) {
 				continue
 			}
 			due = append(due, g)
@@ -521,7 +513,8 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time, confirm 
 		if !ok {
 			continue
 		}
-		g.Checked, g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass, g.CheckedAt = true, string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass), stamp
+		g.measured(res)
+		g.Checked, g.CheckedAt = true, stamp
 		if !offline && !confirm { // a second look is not another round
 			g.RecentFailures = (g.RecentFailures << 1) & 31
 			if res.Class != tunnel.FailOK {
@@ -555,6 +548,7 @@ func (e *Engine) checkSelectiveLocked(generation uint64, now time.Time, confirm 
 		}
 		g.RetryAfter = time.Time{}
 		id := g.ID
+		e.groupWorkID = id
 		switch {
 		case g.Path == tunnel.PathDesync && !e.desyncFallback && now.Sub(g.LastScan) >= groupRetryInterval && e.desyncScan == nil:
 			g.LastScan = now
@@ -609,7 +603,7 @@ func (e *Engine) revertGroupSession(generation uint64, id string) {
 	if !owned {
 		return
 	}
-	g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = string(res.Class), res.FailedHost, res.FailedMode, string(res.TLS12Class), string(res.HRRClass)
+	g.measured(res)
 	if err == nil && res.Class == tunnel.FailOK {
 		g.Path, g.OK, g.Failures, g.Unreachable = tunnel.PathDesync, true, 0, false
 		e.recordFailureLocked(diag.Failure{Component: "tunnel", Event: "group_desync_restored", Target: id})

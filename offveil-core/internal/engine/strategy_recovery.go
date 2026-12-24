@@ -13,7 +13,7 @@ import (
 )
 
 // lineIDLocked names the physical line by its gateway. Unlike the fingerprint
-// it survives a new DHCP lease and a rotated IPv6 address. Empty when unknown.
+// it survives a new DHCP lease. Empty when unknown.
 func (e *Engine) lineIDLocked() string {
 	if e.captureInfo == nil || e.captureInfo.Egress == nil || e.captureInfo.Egress.Gateway == "" {
 		return ""
@@ -326,7 +326,7 @@ func (e *Engine) recoverDesyncStrategySession(generation uint64, groupID string)
 		e.desyncInfo = &info
 		e.saveCachedStrategyLocked(winner.Strategy, "canary:"+groupID)
 		g.OK, g.Failures, g.Unreachable = true, 0, false
-		g.Class, g.FailedHost, g.FailedMode, g.TLS12Class, g.HRRClass = string(gatewayCheck.Class), "", "", string(gatewayCheck.TLS12Class), string(gatewayCheck.HRRClass)
+		g.measured(gatewayCheck)
 		e.desyncScan = nil
 		e.endSwitchLocked()
 		e.recordFailureLocked(diag.Failure{Component: "desync", Event: "strategy_recovered", Strategy: winner.Strategy.ID, Target: groupID})

@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1-beta.5",
+  "version": "1.1.1-beta.6",
   "notes": {
-    "tr": "• VPN açıkken trafiğiniz VPN'de kalır\n• Kısa kopmalarda DNS şifresiz moda geçmez\n• Yazıcı ve modem adları çalışır\n• Menü çubuğunda koruma durumu ve bildirimler\n• Yeni ayar: Engel algılamayı atla",
-    "en": "• Traffic stays in your VPN when one is on\n• Short drops no longer unencrypt DNS\n• Printer and router names work\n• Protection state in the menu bar, notifications\n• New setting: Skip block detection"
+    "tr": "Beta: Kullanmadığınız bir servis engelli diye artık uyarı çıkmıyor. Kullandığınız bir servis açılmıyorsa offveil adını gösteriyor. IPv6 adresi değişince bağlantı yöntemi baştan aranmıyor.",
+    "en": "Beta: No more warnings about blocked services you don't use. If one you do use can't be reached, offveil tells you which. A changing IPv6 address no longer restarts the search for a working method."
   }
 }

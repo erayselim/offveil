@@ -32,14 +32,19 @@ func normalizeExpandHost(host string) (string, bool) {
 }
 
 // System DNS must not wait for lifecycle operations or trigger per-query
-// goroutines, network probes or speculative route changes.
+// goroutines, network probes or speculative route changes. At most it wakes the
+// monitor when a blocked group comes into use.
 func (e *Engine) observeDNSQuery(host string) {
 	host, ok := normalizeExpandHost(host)
 	if !ok || !e.mu.TryLock() {
 		return
 	}
 	defer e.mu.Unlock()
-	if !e.protection || len(e.expandSeen) >= expandMaxHosts {
+	if !e.protection {
+		return
+	}
+	e.noteGroupUseLocked(host)
+	if len(e.expandSeen) >= expandMaxHosts {
 		return
 	}
 	if e.expandSeen == nil {

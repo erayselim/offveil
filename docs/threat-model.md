@@ -49,6 +49,9 @@ deny a name or point it at a private address, except for the canary domains.
 ## Privacy
 
 - No telemetry.
+- To tell whether a blocked service matters, core remembers when programs looked up
+  each canary group (Discord, for example). These times stay in memory, without the
+  names looked up. A support ZIP shows only that a blocked group is in use (`impact`).
 - No crash minidump (SYSTEM process memory would leak PII / packet
   scraps). Panic text goes to `%ProgramData%\offveil\logs`.
 - Anonymous probe sharing, if added, would be opt-in.

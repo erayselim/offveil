@@ -95,7 +95,7 @@ explains it:
 
 | `network.reason` | Summary | Meaning |
 | --- | --- | --- |
-| (none) | Açık | All layers up, persistent canaries open |
+| (none) | Açık | All layers up; no persistent group in use is blocked |
 | `dns_only_fallback` | Sınırlı koruma | Filtering measured, TCP layer could not start; DNS still on |
 | `desync_fallback` | Sınırlı koruma | Local ByeDPI helper unavailable; gateway uses built-in `tls_record_fragment` and retries helper periodically |
 | `dns_not_steered` | Sınırlı koruma | The stub runs, but the system resolver does not use it: the rule could not be written (`dns.steering=failed`) or a check query never arrived (`unreached`) |
@@ -103,7 +103,7 @@ explains it:
 | `vpn_active` | Sınırlı koruma | A full-tunnel VPN of another program carries the IPv4 traffic, so the TCP layer stays off (`mode=dns_only`) and nothing is measured. Not a fault and not a reason to notify; clears after the VPN disconnects |
 | `vpn_dns` | Sınırlı koruma | As above, and the VPN blocks the local stub, so the system DNS rule is taken back and the DNS of the VPN answers (`dns.steering=vpn`). Windows only; the rule returns after the VPN disconnects |
 | `dns_plain_fallback` | Sınırlı koruma | Encrypted DNS tiers (primary DoH, alternative DoH, DoT) are unreachable; local stub temporarily uses unencrypted UDP and probes recovery in the background |
-| `group_unreachable` | Sınırlı koruma | A persistent group opens on no path |
+| `group_unreachable` | Sınırlı koruma | A persistent group in use opens on no path (`groups[].impact=down`) |
 | `offline` | Bağlantı yok | Neutral controls fail on the physical interface too |
 | `recovering` | Yeniden bağlanıyor | A required component is restarting (`transition=transport_recovery`) |
 | `dns_unavailable`, `component_unavailable` | Bozuldu | Broken; `last_error` is set |
@@ -258,8 +258,23 @@ The tunnel is prepared off the lifecycle lock: WARP registration over the
 physical interface, then endpoint preflight across documented hosts and UDP
 ports. Group paths switch at runtime through sing-box selectors (`tcp`, `udp`,
 and `quic`) over a loopback API with a per-gateway secret; the TUN is not
-rebuilt. Optional `groups[].failed_host` and `groups[].tls12_class` report only
-ruleset hostnames and failure classes.
+rebuilt. Optional `groups[].failed_host`, `groups[].failed_mode` (`tls13`,
+`tls12`, `hrr`) and `groups[].tls12_class` report only ruleset hostnames and
+failure classes.
+
+A group is in use while programs keep looking up its domains: at least two lookups
+a minute or more apart, and the last one less than an hour ago. A single burst, such
+as a page that embeds the service or the Discord check of a support export, does
+not count. A group not in use is probed every fifth round. If it is blocked, core still looks for a path once, so that one
+is ready when needed, and then hourly instead of every ten minutes. Using the
+group starts an overdue search at once. `transition=path_search` is set only for
+groups in use.
+
+`groups[].impact` is set while a persistent group is unreachable and in use:
+
+- `down`: the service does not open. This limits the status.
+- `partial`: only `tls12_hosts` other than the first probe host fail, so the
+  service works but its updater may not. Protection stays on and the panel says so.
 
 Failure classes distinguish timeout, EOF, reset, refused, certificate,
 configuration and other dial/probe failures. A handshake slower than three
@@ -290,8 +305,13 @@ Without an exact match, the last strategy of the same ASN is tried first (or,
 while the ASN is unknown, the one last used behind the same gateway address). It
 is stored for the new line only after it opened a group that this line blocks.
 Two lines of one provider with the same gateway address share an entry; the
-regular checks correct it if it does not work. Network change detection still
-uses the fingerprint of local addresses.
+regular checks correct it if it does not work.
+
+Network change detection uses a fingerprint of the local IPv4 address. The IPv6
+/64 prefix is used only on networks without IPv4 or with a shared 464XLAT address,
+so an IPv6 route that comes and goes is not a change. If the fingerprint changes
+but the adapter, its IPv4 address, the gateway and the provider do not, core keeps
+what it knows about the groups.
 
 ## Lifecycle and cleanup
 
@@ -328,6 +348,8 @@ and a dot marks limited, broken or unexpectedly lost protection. Notifications
 come from the same process, never from the service: protection down for 20 seconds
 (30 while it is reconnecting), limited for three minutes, a failed launch
 connection, and recovery that has held for ten seconds after a reported problem.
+The limited notification names the services that do not open. There is no recovery
+notification when a blocked service only fell out of use.
 `recovery_failed: true` means the core lost protection and will not retry by
 itself; it is reported without waiting. Intended stops, sleep, a missing network, a
 visible panel and the **Notifications** setting keep it silent. Otherwise there is

@@ -54,7 +54,8 @@ helper. Evidence is cached per ASN and default gateway; see
 If no strategy opens the group, it moves to the tunnel. Preparation happens off
 the lock; the gateway is rebuilt once only if it has no tunnel yet, otherwise a
 selector switches the group. A failed tunnel marks the group unreachable for ten
-minutes; a group that recovers on its own is marked healthy again.
+minutes, or for an hour while the group is not in use; a group that recovers on
+its own is marked healthy again. Only groups in use affect the status.
 
 ## Native dataplane
 

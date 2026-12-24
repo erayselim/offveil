@@ -10,7 +10,7 @@ const source = ts.transpileModule(
 ).outputText;
 const exportsForTest = {};
 vm.runInNewContext(source, { exports: exportsForTest, Set });
-const { isBrokenStatus, isLimitedStatus, isOfflineStatus, isPlainDnsFallback, connectionState, dnsPortHolder } = exportsForTest;
+const { isBrokenStatus, isLimitedStatus, isOfflineStatus, isPlainDnsFallback, connectionState, dnsPortHolder, affectedGroups } = exportsForTest;
 
 const selective = (extra = {}) => ({
   state: "active", protection: true, last_error: null,
@@ -30,6 +30,29 @@ test("DNS-only fallback, desync fallback, plaintext DNS fallback and an unreacha
     assert.equal(isLimitedStatus(status), true);
     assert.equal(isBrokenStatus(status), false);
     assert.equal(connectionState(status), "limited");
+  }
+});
+
+test("only services the user notices are named", () => {
+  const groups = [
+    { id: "chat", label: "Chat", unreachable: true, impact: "down" },
+    { id: "games", unreachable: true, impact: "down" },
+    { id: "talk", label: "Talk", unreachable: true, impact: "partial" },
+    { id: "unused", label: "Unused", unreachable: true },
+    { id: "fine", label: "Fine", healthy: true },
+  ];
+  const status = selective({ network: { mode: "selective", coverage: "dns_web_desync", healthy: true, groups } });
+  assert.deepEqual([...affectedGroups(status, "down")], ["Chat", "games"]);
+  assert.deepEqual([...affectedGroups(status, "partial")], ["Talk"]);
+  assert.equal(connectionState(status), "protected");
+  assert.equal(affectedGroups(selective(), "down").length, 0);
+  assert.equal(affectedGroups(null, "down").length, 0);
+});
+
+test("the service names are placed in both languages", () => {
+  const i18n = fs.readFileSync(path.join(__dirname, "../offveil-ui/src/i18n.ts"), "utf8");
+  for (const key of ["groupsDownHint", "groupsPartialHint"]) {
+    assert.equal(i18n.match(new RegExp(`^  ${key}: ".*\\{names\\}.*"`, "gm")).length, 2, key);
   }
 });
 
